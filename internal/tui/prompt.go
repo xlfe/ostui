@@ -323,7 +323,7 @@ func (m *promptModel) respond(action string) tea.Cmd {
 		if err := m.database.InsertRule(
 			nodeAddr, rule.Name, "true", "false",
 			rule.Action, rule.Duration, dbOpType, "false",
-			dbOpOperand, dbOpData, "", "false", created,
+			dbOpOperand, dbOpData, "", "false", created, "user",
 		); err != nil {
 			log.Printf("ERROR prompt InsertRule(%s): %v", rule.Name, err)
 		} else {

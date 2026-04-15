@@ -320,7 +320,7 @@ func TestStartEditParsesSimpleRule(t *testing.T) {
 	// Create a simple rule via DB directly.
 	if err := d.InsertRule("unix:local", "simple-rule", "true", "false",
 		"allow", "always", "simple", "false", "process.path", "/usr/bin/curl",
-		"", "false", ""); err != nil {
+		"", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	m.loadRules()
@@ -346,7 +346,7 @@ func TestStartEditParsesListRule(t *testing.T) {
 	jsonData := `[{"type":"simple","operand":"process.path","data":"/usr/bin/curl"},{"type":"simple","operand":"dest.host","data":"example.com"}]`
 	if err := d.InsertRule("unix:local", "list-rule", "true", "false",
 		"allow", "always", "list", "false", "list", jsonData,
-		"", "false", ""); err != nil {
+		"", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	m.loadRules()

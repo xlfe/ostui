@@ -125,5 +125,14 @@ func (d *DB) createTables() error {
 			return err
 		}
 	}
+
+	// Migrations for existing databases.
+	migrations := []string{
+		`ALTER TABLE rules ADD COLUMN source TEXT DEFAULT ''`,
+	}
+	for _, m := range migrations {
+		d.conn.Exec(m) // ignore "duplicate column" errors
+	}
+
 	return nil
 }

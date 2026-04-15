@@ -116,11 +116,11 @@ type NodeRow struct {
 }
 
 // InsertRule inserts or replaces a rule for a node.
-func (d *DB) InsertRule(node, name, enabled, precedence, action, duration, opType, opSensitive, opOperand, opData, description, nolog, created string) error {
+func (d *DB) InsertRule(node, name, enabled, precedence, action, duration, opType, opSensitive, opOperand, opData, description, nolog, created, source string) error {
 	now := time.Now().Format(time.RFC3339)
 	_, err := d.conn.Exec(
-		`INSERT INTO rules (time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO rules (time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created, source)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(node, name) DO UPDATE SET
 			time=excluded.time,
 			enabled=excluded.enabled,
@@ -132,8 +132,9 @@ func (d *DB) InsertRule(node, name, enabled, precedence, action, duration, opTyp
 			operator_operand=excluded.operator_operand,
 			operator_data=excluded.operator_data,
 			description=excluded.description,
-			nolog=excluded.nolog`,
-		now, node, name, enabled, precedence, action, duration, opType, opSensitive, opOperand, opData, description, nolog, created,
+			nolog=excluded.nolog,
+			source=excluded.source`,
+		now, node, name, enabled, precedence, action, duration, opType, opSensitive, opOperand, opData, description, nolog, created, source,
 	)
 	return err
 }
@@ -149,9 +150,9 @@ func (d *DB) GetRules(node string) ([]RuleRow, error) {
 	var rows *sql.Rows
 	var err error
 	if node == "" {
-		rows, err = d.conn.Query(`SELECT time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created FROM rules ORDER BY name`)
+		rows, err = d.conn.Query(`SELECT time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created, COALESCE(source,'') FROM rules ORDER BY name`)
 	} else {
-		rows, err = d.conn.Query(`SELECT time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created FROM rules WHERE node=? ORDER BY name`, node)
+		rows, err = d.conn.Query(`SELECT time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created, COALESCE(source,'') FROM rules WHERE node=? ORDER BY name`, node)
 	}
 	if err != nil {
 		return nil, err
@@ -161,7 +162,7 @@ func (d *DB) GetRules(node string) ([]RuleRow, error) {
 	var result []RuleRow
 	for rows.Next() {
 		var r RuleRow
-		if err := rows.Scan(&r.Time, &r.Node, &r.Name, &r.Enabled, &r.Precedence, &r.Action, &r.Duration, &r.OpType, &r.OpSensitive, &r.OpOperand, &r.OpData, &r.Description, &r.Nolog, &r.Created); err != nil {
+		if err := rows.Scan(&r.Time, &r.Node, &r.Name, &r.Enabled, &r.Precedence, &r.Action, &r.Duration, &r.OpType, &r.OpSensitive, &r.OpOperand, &r.OpData, &r.Description, &r.Nolog, &r.Created, &r.Source); err != nil {
 			return nil, err
 		}
 		result = append(result, r)
@@ -172,7 +173,7 @@ func (d *DB) GetRules(node string) ([]RuleRow, error) {
 type RuleRow struct {
 	Time, Node, Name, Enabled, Precedence, Action, Duration string
 	OpType, OpSensitive, OpOperand, OpData                  string
-	Description, Nolog, Created                              string
+	Description, Nolog, Created, Source                      string
 }
 
 // InsertAlert inserts an alert record.
@@ -299,8 +300,8 @@ func (d *DB) BulkInsertRules(node string, rules []RuleRow) error {
 	defer tx.Rollback()
 
 	stmt, err := tx.Prepare(
-		`INSERT OR REPLACE INTO rules (time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		`INSERT OR REPLACE INTO rules (time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created, source)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -312,7 +313,7 @@ func (d *DB) BulkInsertRules(node string, rules []RuleRow) error {
 		if created == "" {
 			created = now
 		}
-		if _, err := stmt.Exec(now, node, r.Name, r.Enabled, r.Precedence, r.Action, r.Duration, r.OpType, r.OpSensitive, r.OpOperand, r.OpData, r.Description, r.Nolog, created); err != nil {
+		if _, err := stmt.Exec(now, node, r.Name, r.Enabled, r.Precedence, r.Action, r.Duration, r.OpType, r.OpSensitive, r.OpOperand, r.OpData, r.Description, r.Nolog, created, "system"); err != nil {
 			return err
 		}
 	}

@@ -285,7 +285,7 @@ func (m *rulesModel) saveEditor() {
 	created := time.Now().Format(time.RFC3339)
 	if err := m.database.InsertRule(node, v[fieldName], v[fieldEnabled], v[fieldPrecedence],
 		v[fieldAction], v[fieldDuration], dbOpType, "false",
-		dbOpOperand, dbOpData, v[fieldDescription], v[fieldNolog], created); err != nil {
+		dbOpOperand, dbOpData, v[fieldDescription], v[fieldNolog], created, "user"); err != nil {
 		log.Printf("ERROR saveEditor InsertRule(%s): %v", v[fieldName], err)
 	}
 
@@ -653,8 +653,16 @@ func nixExportPath() string {
 
 func (m *rulesModel) exportNix() {
 	m.loadRules()
-	if len(m.rules) == 0 {
-		m.statusMsg = "No rules to export"
+
+	// Only export user-created rules, not system/daemon rules.
+	var userRules []db.RuleRow
+	for _, r := range m.rules {
+		if r.Source == "user" {
+			userRules = append(userRules, r)
+		}
+	}
+	if len(userRules) == 0 {
+		m.statusMsg = "No user rules to export"
 		m.statusTime = time.Now()
 		return
 	}
@@ -667,7 +675,7 @@ func (m *rulesModel) exportNix() {
 		return
 	}
 
-	nix := ExportRulesToNix(m.rules)
+	nix := ExportRulesToNix(userRules)
 	if err := os.WriteFile(path, []byte(nix), 0644); err != nil {
 		log.Printf("ERROR exportNix: %v", err)
 		m.statusMsg = fmt.Sprintf("Export failed: %v", err)
@@ -675,7 +683,7 @@ func (m *rulesModel) exportNix() {
 		return
 	}
 
-	m.statusMsg = fmt.Sprintf("Exported %d rules to %s", len(m.rules), path)
+	m.statusMsg = fmt.Sprintf("Exported %d user rules to %s", len(userRules), path)
 	m.statusTime = time.Now()
 }
 

@@ -102,6 +102,7 @@ func TestInsertRule(t *testing.T) {
 		"allow", "always", "simple", "false",
 		"dest.host", "example.com", "test rule", "false",
 		time.Now().Format(time.RFC3339),
+		"",
 	)
 	if err != nil {
 		t.Fatalf("InsertRule failed: %v", err)
@@ -112,7 +113,7 @@ func TestDeleteRule(t *testing.T) {
 	d := openTestDB(t)
 	d.InsertRule("peer:1.2.3.4", "delete-me", "true", "false",
 		"deny", "once", "simple", "false",
-		"dest.host", "bad.com", "", "false", "")
+		"dest.host", "bad.com", "", "false", "", "")
 
 	err := d.DeleteRule("delete-me", "peer:1.2.3.4")
 	if err != nil {
@@ -134,9 +135,9 @@ func TestGetRules(t *testing.T) {
 	d := openTestDB(t)
 
 	// Insert rules for two nodes.
-	d.InsertRule("peer:1.2.3.4", "rule1", "true", "false", "allow", "always", "simple", "false", "dest.host", "a.com", "", "false", "")
-	d.InsertRule("peer:1.2.3.4", "rule2", "true", "false", "deny", "once", "simple", "false", "dest.host", "b.com", "", "false", "")
-	d.InsertRule("peer:5.6.7.8", "rule3", "true", "false", "allow", "always", "simple", "false", "dest.host", "c.com", "", "false", "")
+	d.InsertRule("peer:1.2.3.4", "rule1", "true", "false", "allow", "always", "simple", "false", "dest.host", "a.com", "", "false", "", "")
+	d.InsertRule("peer:1.2.3.4", "rule2", "true", "false", "deny", "once", "simple", "false", "dest.host", "b.com", "", "false", "", "")
+	d.InsertRule("peer:5.6.7.8", "rule3", "true", "false", "allow", "always", "simple", "false", "dest.host", "c.com", "", "false", "", "")
 
 	// Get rules for a specific node.
 	rules, err := d.GetRules("peer:1.2.3.4")
@@ -161,7 +162,7 @@ func TestUpdateRuleEnabled(t *testing.T) {
 	d := openTestDB(t)
 	d.InsertRule("peer:1.2.3.4", "toggle-rule", "true", "false",
 		"allow", "always", "simple", "false",
-		"dest.host", "example.com", "", "false", "")
+		"dest.host", "example.com", "", "false", "", "")
 
 	err := d.UpdateRuleEnabled("toggle-rule", "peer:1.2.3.4", "false")
 	if err != nil {
@@ -255,7 +256,7 @@ func TestRuleTypes(t *testing.T) {
 			err := d.InsertRule(
 				"peer:1.2.3.4", tt.name, tt.enabled, "false",
 				tt.action, tt.duration, tt.opType, tt.sensitive,
-				tt.operand, tt.data, "", "false", "",
+				tt.operand, tt.data, "", "false", "", "",
 			)
 			if err != nil {
 				t.Fatalf("InsertRule failed: %v", err)
@@ -303,7 +304,7 @@ func TestRuleDurations(t *testing.T) {
 			name := "dur-" + dur
 			err := d.InsertRule("peer:1.2.3.4", name, "true", "false",
 				"allow", dur, "simple", "false",
-				"dest.host", "example.com", "", "false", "")
+				"dest.host", "example.com", "", "false", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -338,7 +339,7 @@ func TestRuleActions(t *testing.T) {
 			name := "action-" + action
 			err := d.InsertRule("peer:1.2.3.4", name, "true", "false",
 				action, "always", "simple", "false",
-				"dest.host", "example.com", "", "false", "")
+				"dest.host", "example.com", "", "false", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -368,7 +369,7 @@ func TestRulePrecedence(t *testing.T) {
 	d := openTestDB(t)
 	err := d.InsertRule("peer:1.2.3.4", "prec-rule", "true", "true",
 		"allow", "always", "simple", "false",
-		"dest.host", "example.com", "", "false", "")
+		"dest.host", "example.com", "", "false", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +390,7 @@ func TestRuleNolog(t *testing.T) {
 	d := openTestDB(t)
 	err := d.InsertRule("peer:1.2.3.4", "nolog-rule", "true", "false",
 		"allow", "always", "simple", "false",
-		"dest.host", "example.com", "", "true", "")
+		"dest.host", "example.com", "", "true", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +411,7 @@ func TestRuleEnabledDisabled(t *testing.T) {
 	d := openTestDB(t)
 	err := d.InsertRule("peer:1.2.3.4", "disabled-rule", "false", "false",
 		"deny", "always", "simple", "false",
-		"dest.host", "disabled.com", "", "false", "")
+		"dest.host", "disabled.com", "", "false", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +434,7 @@ func TestDuplicateRuleHandling(t *testing.T) {
 	// Insert a rule.
 	err := d.InsertRule("peer:1.2.3.4", "dup-rule", "true", "false",
 		"allow", "always", "simple", "false",
-		"dest.host", "first.com", "first desc", "false", "")
+		"dest.host", "first.com", "first desc", "false", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +442,7 @@ func TestDuplicateRuleHandling(t *testing.T) {
 	// Insert a rule with same (node, name) should update via ON CONFLICT.
 	err = d.InsertRule("peer:1.2.3.4", "dup-rule", "false", "true",
 		"deny", "once", "regexp", "true",
-		"dest.host", "second.com", "second desc", "true", "")
+		"dest.host", "second.com", "second desc", "true", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +479,7 @@ func TestRuleDescription(t *testing.T) {
 	d := openTestDB(t)
 	err := d.InsertRule("peer:1.2.3.4", "desc-rule", "true", "false",
 		"allow", "always", "simple", "false",
-		"dest.host", "example.com", "This is a test rule description", "false", "")
+		"dest.host", "example.com", "This is a test rule description", "false", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +500,7 @@ func TestRuleSensitiveCase(t *testing.T) {
 	d := openTestDB(t)
 	err := d.InsertRule("peer:1.2.3.4", "sensitive-rule", "true", "false",
 		"allow", "always", "simple", "true",
-		"dest.host", "Example.COM", "", "false", "")
+		"dest.host", "Example.COM", "", "false", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,10 +824,10 @@ func TestDeleteNodeRemovesAll(t *testing.T) {
 	if err := d.UpsertNode(node, "host1", "1.0", "100", "2", "5", "0", "1.0", "online"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.InsertRule(node, "rule1", "true", "false", "allow", "always", "simple", "false", "process.path", "/bin/a", "", "false", ""); err != nil {
+	if err := d.InsertRule(node, "rule1", "true", "false", "allow", "always", "simple", "false", "process.path", "/bin/a", "", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.InsertRule(node, "rule2", "true", "false", "deny", "once", "simple", "false", "dest.host", "evil.com", "", "false", ""); err != nil {
+	if err := d.InsertRule(node, "rule2", "true", "false", "deny", "once", "simple", "false", "dest.host", "evil.com", "", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.InsertConnection("2025-01-01T00:00:00Z", node, "allow", "tcp", "127.0.0.1", "1234", "1.2.3.4", "host", "443", "1000", "100", "/bin/a", "", "/tmp", "rule1"); err != nil {
@@ -873,10 +874,10 @@ func TestDeleteNodeDoesNotAffectOtherNodes(t *testing.T) {
 	node1 := "peer:1.1.1.1"
 	node2 := "peer:2.2.2.2"
 
-	if err := d.InsertRule(node1, "rule-keep", "true", "false", "allow", "always", "simple", "false", "process.path", "/bin/a", "", "false", ""); err != nil {
+	if err := d.InsertRule(node1, "rule-keep", "true", "false", "allow", "always", "simple", "false", "process.path", "/bin/a", "", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.InsertRule(node2, "rule-delete", "true", "false", "deny", "once", "simple", "false", "dest.host", "evil.com", "", "false", ""); err != nil {
+	if err := d.InsertRule(node2, "rule-delete", "true", "false", "deny", "once", "simple", "false", "dest.host", "evil.com", "", "false", "", ""); err != nil {
 		t.Fatal(err)
 	}
 
