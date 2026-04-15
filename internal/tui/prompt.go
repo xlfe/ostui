@@ -356,19 +356,29 @@ func (m *promptModel) View() string {
 		proc, dest, strings.ToUpper(conn.Protocol), conn.DstPort,
 	))
 
+	// Truncate long values to fit within the modal content area.
+	// Modal is 66 wide - 2 border - 4 padding - 12 label/spacing = 48.
+	const maxVal = 48
+	trunc := func(s string) string {
+		if len(s) > maxVal {
+			return s[:maxVal-1] + "…"
+		}
+		return s
+	}
+
 	// Process info.
 	info := strings.Join([]string{
-		promptLabelStyle.Render("Process:") + "  " + promptValueStyle.Render(conn.ProcessPath),
-		promptLabelStyle.Render("Args:") + "     " + promptValueStyle.Render(strings.Join(conn.ProcessArgs, " ")),
+		promptLabelStyle.Render("Process:") + "  " + promptValueStyle.Render(trunc(conn.ProcessPath)),
+		promptLabelStyle.Render("Args:") + "     " + promptValueStyle.Render(trunc(strings.Join(conn.ProcessArgs, " "))),
 		promptLabelStyle.Render("PID:") + "      " + promptValueStyle.Render(fmt.Sprintf("%d", conn.ProcessId)) +
 			"    " + promptLabelStyle.Render("UID:") + " " + promptValueStyle.Render(fmt.Sprintf("%d", conn.UserId)),
-		promptLabelStyle.Render("Dst:") + "      " + promptValueStyle.Render(fmt.Sprintf("%s (%s)", conn.DstIp, conn.DstHost)),
+		promptLabelStyle.Render("Dst:") + "      " + promptValueStyle.Render(trunc(fmt.Sprintf("%s (%s)", conn.DstIp, conn.DstHost))),
 		promptLabelStyle.Render("Port:") + "     " + promptValueStyle.Render(fmt.Sprintf("%d", conn.DstPort)) +
 			"    " + promptLabelStyle.Render("Proto:") + " " + promptValueStyle.Render(conn.Protocol),
 	}, "\n")
 
 	if m.showDetails {
-		info += "\n" + promptLabelStyle.Render("CWD:") + "      " + promptValueStyle.Render(conn.ProcessCwd)
+		info += "\n" + promptLabelStyle.Render("CWD:") + "      " + promptValueStyle.Render(trunc(conn.ProcessCwd))
 		info += "\n" + promptLabelStyle.Render("Src:") + "      " + promptValueStyle.Render(fmt.Sprintf("%s:%d", conn.SrcIp, conn.SrcPort))
 		for k, v := range conn.ProcessChecksums {
 			info += "\n" + promptLabelStyle.Render(k+":") + "     " + promptValueStyle.Render(v)
