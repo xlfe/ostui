@@ -56,7 +56,11 @@ make proto
   --default-action deny \
   --default-duration "until restart" \
   --default-timeout 90 \
-  --group-window 60
+  --group-window 60 \
+  --history-days 7 \
+  --max-connections 100000 \
+  --max-alerts 10000 \
+  --max-log-size 10485760
 ```
 
 Make sure `opensnitchd` is configured to connect to the same socket address.
@@ -73,6 +77,10 @@ Make sure `opensnitchd` is configured to connect to the same socket address.
 | `--group-window` | `60` | Seconds to group recent connections |
 | `--log-file` | `~/.config/ostui/ostui.log` | Log file path |
 | `--max-msg-length` | `4194304` | gRPC max message size |
+| `--history-days` | `7` | Days to retain connection and alert history; `0` disables age cleanup |
+| `--max-connections` | `100000` | Maximum connection rows to keep; `0` disables count cleanup |
+| `--max-alerts` | `10000` | Maximum alert rows to keep; `0` disables count cleanup |
+| `--max-log-size` | `10485760` | Rotate `ostui.log` to `.1` above this many bytes; `0` disables rotation |
 
 ## Key Bindings
 
@@ -137,7 +145,7 @@ Make sure `opensnitchd` is configured to connect to the same socket address.
 
 ## Logging
 
-All errors and events are logged to `~/.config/ostui/ostui.log`. Tail it for debugging:
+All errors and events are logged to `~/.config/ostui/ostui.log`. The log rotates to `ostui.log.1` when it exceeds `--max-log-size`. Tail it for debugging:
 
 ```sh
 tail -f ~/.config/ostui/ostui.log
@@ -145,7 +153,7 @@ tail -f ~/.config/ostui/ostui.log
 
 ## Database
 
-ostui uses SQLite with a schema compatible with the official OpenSnitch GUI. Connection history persists across restarts and is loaded on startup. The database is stored at `~/.config/ostui/ostui.db` by default.
+ostui uses SQLite with a schema compatible with the official OpenSnitch GUI. Recent connection history persists across restarts and is loaded on startup. The database is stored at `~/.config/ostui/ostui.db` by default, with cleanup controlled by `--history-days`, `--max-connections`, and `--max-alerts`.
 
 ## License
 

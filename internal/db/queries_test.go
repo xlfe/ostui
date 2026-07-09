@@ -1,7 +1,9 @@
 package db
 
 import (
+	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,6 +53,105 @@ func TestInsertConnectionDuplicate(t *testing.T) {
 	}
 	if len(rows) != 1 {
 		t.Fatalf("expected 1 connection after duplicate insert, got %d", len(rows))
+	}
+}
+
+func TestInsertConnectionTruncatesStoredArgs(t *testing.T) {
+	d := openTestDB(t)
+	longArgs := strings.Repeat("x", maxStoredProcessArgsLen+100)
+
+	if err := d.InsertConnection(
+		time.Now().Format(time.RFC3339), "peer:1.2.3.4", "allow", "tcp",
+		"127.0.0.1", "12345", "8.8.8.8", "dns.google", "443",
+		"1000", "9876", "/usr/bin/curl", longArgs, "/tmp", "allow-curl",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.GetConnections(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(rows))
+	}
+	if len(rows[0].ProcessArgs) != maxStoredProcessArgsLen {
+		t.Fatalf("expected process args length %d, got %d", maxStoredProcessArgsLen, len(rows[0].ProcessArgs))
+	}
+}
+
+func TestOpenMigratesOldConnectionsSchema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "old.db")
+	conn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`CREATE TABLE connections (
+		time TEXT,
+		node TEXT,
+		action TEXT,
+		protocol TEXT,
+		src_ip TEXT,
+		src_port TEXT,
+		dst_ip TEXT,
+		dst_host TEXT,
+		dst_port TEXT,
+		uid TEXT,
+		pid TEXT,
+		process TEXT,
+		process_args TEXT,
+		process_cwd TEXT,
+		rule TEXT,
+		UNIQUE(node, action, protocol, src_ip, src_port, dst_ip, dst_port, uid, pid, process, process_args)
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`CREATE INDEX details_query_index ON connections (process, process_args, uid, pid, dst_ip, dst_host, dst_port, action, node, protocol)`); err != nil {
+		t.Fatal(err)
+	}
+	longArgs := strings.Repeat("x", maxStoredProcessArgsLen+100)
+	if _, err := conn.Exec(
+		`INSERT INTO connections (time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		time.Now().Format(time.RFC3339), "peer", "allow", "tcp", "127.0.0.1", "1234", "8.8.8.8", "dns.google", "443", "1000", "42", "/bin/app", longArgs, "/tmp", "rule",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	hasKey, err := d.hasColumn("connections", "connection_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasKey {
+		t.Fatal("expected migrated connections table to have connection_key")
+	}
+
+	var detailsIndexCount int
+	if err := d.conn.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name='details_query_index'`).Scan(&detailsIndexCount); err != nil {
+		t.Fatal(err)
+	}
+	if detailsIndexCount != 0 {
+		t.Fatal("details_query_index should be dropped")
+	}
+
+	rows, err := d.GetConnections(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 migrated row, got %d", len(rows))
+	}
+	if len(rows[0].ProcessArgs) != maxStoredProcessArgsLen {
+		t.Fatalf("expected migrated process args length %d, got %d", maxStoredProcessArgsLen, len(rows[0].ProcessArgs))
 	}
 }
 
@@ -215,6 +316,75 @@ func TestBulkInsertRulesEmpty(t *testing.T) {
 	err := d.BulkInsertRules("peer:1.2.3.4", nil)
 	if err != nil {
 		t.Fatalf("BulkInsertRules with nil should succeed, got: %v", err)
+	}
+}
+
+func TestReplaceDaemonRulesRemovesStaleNonUserRules(t *testing.T) {
+	d := openTestDB(t)
+	node := "peer:1.2.3.4"
+
+	if err := d.InsertRule(node, "keep-user", "true", "false", "allow", "always", "simple", "false", "dest.host", "keep.example", "", "false", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InsertRule(node, "stale-system", "true", "false", "allow", "until restart", "simple", "false", "dest.host", "old.example", "", "false", "", "system"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := d.ReplaceDaemonRules(node, []RuleRow{{
+		Name: "current-system", Enabled: "true", Precedence: "false",
+		Action: "allow", Duration: "until restart", OpType: "simple",
+		OpSensitive: "false", OpOperand: "dest.host", OpData: "new.example",
+	}})
+	if err != nil {
+		t.Fatalf("ReplaceDaemonRules failed: %v", err)
+	}
+
+	rules, err := d.GetRules(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, r := range rules {
+		names[r.Name] = true
+	}
+	if !names["keep-user"] {
+		t.Fatal("user rule should be preserved")
+	}
+	if !names["current-system"] {
+		t.Fatal("current daemon rule should be inserted")
+	}
+	if names["stale-system"] {
+		t.Fatal("stale daemon rule should be removed")
+	}
+}
+
+func TestReplaceDaemonRulesPreservesUserSourceOnConflict(t *testing.T) {
+	d := openTestDB(t)
+	node := "peer:1.2.3.4"
+
+	if err := d.InsertRule(node, "same-name", "true", "false", "allow", "always", "simple", "false", "dest.host", "old.example", "", "false", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceDaemonRules(node, []RuleRow{{
+		Name: "same-name", Enabled: "true", Precedence: "false",
+		Action: "allow", Duration: "always", OpType: "simple",
+		OpSensitive: "false", OpOperand: "dest.host", OpData: "new.example",
+	}}); err != nil {
+		t.Fatalf("ReplaceDaemonRules failed: %v", err)
+	}
+
+	rules, err := d.GetRules(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 rule, got %d", len(rules))
+	}
+	if rules[0].Source != "user" {
+		t.Fatalf("expected source user to be preserved, got %q", rules[0].Source)
+	}
+	if rules[0].OpData != "new.example" {
+		t.Fatalf("expected daemon data to refresh, got %q", rules[0].OpData)
 	}
 }
 
@@ -792,6 +962,85 @@ func TestPurgeConnectionsNothingToDelete(t *testing.T) {
 	}
 	if deleted != 0 {
 		t.Fatalf("expected 0 deleted, got %d", deleted)
+	}
+}
+
+func TestLimitConnections(t *testing.T) {
+	d := openTestDB(t)
+
+	for i := 0; i < 5; i++ {
+		ts := time.Now().Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+		if err := d.InsertConnection(ts, "peer", "allow", "tcp", "127.0.0.1", "1", "8.8.8.8", "dns.google", "443", "1000", "100", "/bin/app", string(rune('a'+i)), "/tmp", "rule"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deleted, err := d.LimitConnections(2)
+	if err != nil {
+		t.Fatalf("LimitConnections failed: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("expected 3 deleted, got %d", deleted)
+	}
+	rows, err := d.GetConnections(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 remaining rows, got %d", len(rows))
+	}
+}
+
+func TestLimitAlerts(t *testing.T) {
+	d := openTestDB(t)
+
+	for i := 0; i < 5; i++ {
+		if err := d.InsertAlert("peer", "warning", "alert", "low", "connection", string(rune('a'+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deleted, err := d.LimitAlerts(2)
+	if err != nil {
+		t.Fatalf("LimitAlerts failed: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("expected 3 deleted, got %d", deleted)
+	}
+	alerts, err := d.GetAlerts(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("expected 2 remaining alerts, got %d", len(alerts))
+	}
+}
+
+func TestDeleteTemporaryRules(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.InsertRule("peer", "always-rule", "true", "false", "allow", "always", "simple", "false", "dest.host", "keep.example", "", "false", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InsertRule("peer", "restart-rule", "true", "false", "allow", "until restart", "simple", "false", "dest.host", "drop.example", "", "false", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.InsertRule("peer", "once-rule", "true", "false", "deny", "once", "simple", "false", "dest.host", "drop2.example", "", "false", "", "system"); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := d.DeleteTemporaryRules()
+	if err != nil {
+		t.Fatalf("DeleteTemporaryRules failed: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("expected 2 deleted, got %d", deleted)
+	}
+	rules, err := d.GetRules("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 || rules[0].Name != "always-rule" {
+		t.Fatalf("expected only always-rule to remain, got %#v", rules)
 	}
 }
 

@@ -26,6 +26,9 @@ type service struct {
 
 	lastStatsMu sync.Mutex
 	lastStats   map[string]map[int64]struct{}
+
+	maintenanceMu   sync.Mutex
+	lastMaintenance time.Time
 }
 
 func newService(cfg *config.Config, eventBus *bus.EventBus, database *db.DB) *service {
@@ -128,14 +131,12 @@ func (s *service) Subscribe(ctx context.Context, clientConfig *pb.ClientConfig) 
 
 	s.nodes.Register(nodeAddr, clientConfig, peerAddr)
 
-	if len(clientConfig.Rules) > 0 {
-		rows := make([]db.RuleRow, len(clientConfig.Rules))
-		for i, r := range clientConfig.Rules {
-			rows[i] = ruleToRow(r)
-		}
-		if err := s.db.BulkInsertRules(nodeAddr, rows); err != nil {
-			log.Printf("ERROR db.BulkInsertRules(%s, %d rules): %v", nodeAddr, len(rows), err)
-		}
+	rows := make([]db.RuleRow, len(clientConfig.Rules))
+	for i, r := range clientConfig.Rules {
+		rows[i] = ruleToRow(r)
+	}
+	if err := s.db.ReplaceDaemonRules(nodeAddr, rows); err != nil {
+		log.Printf("ERROR db.ReplaceDaemonRules(%s, %d rules): %v", nodeAddr, len(rows), err)
 	}
 
 	if err := s.db.UpsertNode(nodeAddr, clientConfig.Name, clientConfig.Version,
@@ -296,6 +297,8 @@ func (s *service) processEvents(nodeAddr string, stats *pb.Statistics) {
 	s.lastStatsMu.Lock()
 	s.lastStats[nodeAddr] = newSeen
 	s.lastStatsMu.Unlock()
+
+	s.maintainStorage(false)
 }
 
 func (s *service) updateStats(stats *pb.Statistics) {
@@ -312,6 +315,25 @@ func (s *service) updateStats(stats *pb.Statistics) {
 		if err := s.db.UpsertStats(pair.table, pair.data); err != nil {
 			log.Printf("ERROR db.UpsertStats(%s): %v", pair.table, err)
 		}
+	}
+}
+
+func (s *service) maintainStorage(compact bool) {
+	s.maintenanceMu.Lock()
+	if !compact && time.Since(s.lastMaintenance) < 5*time.Minute {
+		s.maintenanceMu.Unlock()
+		return
+	}
+	s.lastMaintenance = time.Now()
+	s.maintenanceMu.Unlock()
+
+	deleted, err := s.db.Maintain(s.cfg.HistoryDays, s.cfg.MaxConnections, s.cfg.MaxAlerts, compact)
+	if err != nil {
+		log.Printf("ERROR db maintenance: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("db maintenance deleted %d stale rows", deleted)
 	}
 }
 

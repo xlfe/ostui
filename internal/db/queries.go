@@ -1,20 +1,49 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
 )
 
+const (
+	maxStoredProcessPathLen = 512
+	maxStoredProcessArgsLen = 512
+	maxStoredProcessCwdLen  = 512
+)
+
 // InsertConnection inserts a connection event, ignoring duplicates.
 func (d *DB) InsertConnection(t, node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs, processCwd, rule string) error {
+	process = truncateStoredText(process, maxStoredProcessPathLen)
+	processArgs = truncateStoredText(processArgs, maxStoredProcessArgsLen)
+	processCwd = truncateStoredText(processCwd, maxStoredProcessCwdLen)
+	key := connectionKey(node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs)
+
 	_, err := d.conn.Exec(
-		`INSERT OR IGNORE INTO connections (time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t, node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs, processCwd, rule,
+		`INSERT OR IGNORE INTO connections (time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule, connection_key)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t, node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs, processCwd, rule, key,
 	)
 	return err
+}
+
+func connectionKey(node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs string) string {
+	h := sha256.New()
+	for _, part := range []string{node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func truncateStoredText(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
 
 // GetConnections returns recent connections, newest first.
@@ -40,8 +69,8 @@ func (d *DB) GetConnections(limit int) ([]ConnectionRow, error) {
 }
 
 type ConnectionRow struct {
-	Time, Node, Action, Protocol          string
-	SrcIP, SrcPort, DstIP, DstHost, DstPort string
+	Time, Node, Action, Protocol                     string
+	SrcIP, SrcPort, DstIP, DstHost, DstPort          string
 	UID, PID, Process, ProcessArgs, ProcessCwd, Rule string
 }
 
@@ -173,7 +202,57 @@ func (d *DB) GetRules(node string) ([]RuleRow, error) {
 type RuleRow struct {
 	Time, Node, Name, Enabled, Precedence, Action, Duration string
 	OpType, OpSensitive, OpOperand, OpData                  string
-	Description, Nolog, Created, Source                      string
+	Description, Nolog, Created, Source                     string
+}
+
+// ReplaceDaemonRules replaces non-user rules for a node with the daemon's
+// current rule set. User-authored local rules are preserved.
+func (d *DB) ReplaceDaemonRules(node string, rules []RuleRow) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM rules WHERE node=? AND COALESCE(source, '') != 'user'`, node); err != nil {
+		return fmt.Errorf("delete daemon rules for node %s: %w", node, err)
+	}
+	if len(rules) == 0 {
+		return tx.Commit()
+	}
+
+	stmt, err := tx.Prepare(
+		`INSERT INTO rules (time, node, name, enabled, precedence, action, duration, operator_type, operator_sensitive, operator_operand, operator_data, description, nolog, created, source)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(node, name) DO UPDATE SET
+			time=excluded.time,
+			enabled=excluded.enabled,
+			precedence=excluded.precedence,
+			action=excluded.action,
+			duration=excluded.duration,
+			operator_type=excluded.operator_type,
+			operator_sensitive=excluded.operator_sensitive,
+			operator_operand=excluded.operator_operand,
+			operator_data=excluded.operator_data,
+			description=excluded.description,
+			nolog=excluded.nolog,
+			source=CASE WHEN rules.source='user' THEN rules.source ELSE excluded.source END`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := time.Now().Format(time.RFC3339)
+	for _, r := range rules {
+		created := r.Created
+		if created == "" {
+			created = now
+		}
+		if _, err := stmt.Exec(now, node, r.Name, r.Enabled, r.Precedence, r.Action, r.Duration, r.OpType, r.OpSensitive, r.OpOperand, r.OpData, r.Description, r.Nolog, created, "system"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // InsertAlert inserts an alert record.
@@ -207,7 +286,7 @@ func (d *DB) GetAlerts(limit int) ([]AlertRow, error) {
 
 type AlertRow struct {
 	Time, Node, Type, Action, Priority, What, Body string
-	Status                                          int
+	Status                                         int
 }
 
 // UpsertStats batch upserts hit counts for a stats table (hosts, procs, addrs, ports, users).
@@ -269,7 +348,7 @@ func (d *DB) GetTopStats(table string, limit int) ([]StatsRow, error) {
 
 type StatsRow struct {
 	What string
-	Hits  int64
+	Hits int64
 }
 
 // PurgeConnections deletes connections older than the given duration.
@@ -280,6 +359,109 @@ func (d *DB) PurgeConnections(olderThan time.Duration) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// PurgeAlerts deletes alerts older than the given duration.
+func (d *DB) PurgeAlerts(olderThan time.Duration) (int64, error) {
+	cutoff := time.Now().Add(-olderThan).Format(time.RFC3339)
+	res, err := d.conn.Exec(`DELETE FROM alerts WHERE time < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// LimitConnections keeps only the newest max connection rows.
+func (d *DB) LimitConnections(max int) (int64, error) {
+	if max <= 0 {
+		return 0, nil
+	}
+	res, err := d.conn.Exec(
+		`DELETE FROM connections
+		 WHERE rowid IN (
+			SELECT rowid FROM connections ORDER BY time DESC, rowid DESC LIMIT -1 OFFSET ?
+		 )`,
+		max,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// LimitAlerts keeps only the newest max alert rows.
+func (d *DB) LimitAlerts(max int) (int64, error) {
+	if max <= 0 {
+		return 0, nil
+	}
+	res, err := d.conn.Exec(
+		`DELETE FROM alerts
+		 WHERE rowid IN (
+			SELECT rowid FROM alerts ORDER BY rowid DESC LIMIT -1 OFFSET ?
+		 )`,
+		max,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// DeleteTemporaryRules removes rules with runtime-only durations from the
+// local cache. Permanent rules use duration "always".
+func (d *DB) DeleteTemporaryRules() (int64, error) {
+	res, err := d.conn.Exec(`DELETE FROM rules WHERE duration != 'always'`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// Compact reclaims free SQLite pages after large cleanup operations.
+func (d *DB) Compact() error {
+	if _, err := d.conn.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return err
+	}
+	if _, err := d.conn.Exec(`VACUUM`); err != nil {
+		return err
+	}
+	_, err := d.conn.Exec(`PRAGMA optimize`)
+	return err
+}
+
+// Maintain applies retention and row-count limits. It optionally compacts the
+// database when rows were removed, which can be expensive on large databases.
+func (d *DB) Maintain(historyDays, maxConnections, maxAlerts int, compact bool) (int64, error) {
+	var deleted int64
+	if historyDays > 0 {
+		retention := time.Duration(historyDays) * 24 * time.Hour
+		n, err := d.PurgeConnections(retention)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += n
+		n, err = d.PurgeAlerts(retention)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += n
+	}
+	n, err := d.LimitConnections(maxConnections)
+	if err != nil {
+		return deleted, err
+	}
+	deleted += n
+	n, err = d.LimitAlerts(maxAlerts)
+	if err != nil {
+		return deleted, err
+	}
+	deleted += n
+	if compact && deleted > 0 {
+		if err := d.Compact(); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }
 
 // UpdateRuleEnabled sets the enabled field of a rule.

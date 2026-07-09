@@ -175,6 +175,10 @@ func TestConfigFields(t *testing.T) {
 		DefaultDuration: "5m",
 		DefaultTimeout:  45,
 		MaxMsgLength:    8388608,
+		HistoryDays:     14,
+		MaxConnections:  200000,
+		MaxAlerts:       20000,
+		MaxLogSize:      25 * 1024 * 1024,
 	}
 
 	if c.Socket != "unix:///tmp/test.sock" {
@@ -200,6 +204,18 @@ func TestConfigFields(t *testing.T) {
 	}
 	if c.MaxMsgLength != 8388608 {
 		t.Error("MaxMsgLength field")
+	}
+	if c.HistoryDays != 14 {
+		t.Error("HistoryDays field")
+	}
+	if c.MaxConnections != 200000 {
+		t.Error("MaxConnections field")
+	}
+	if c.MaxAlerts != 20000 {
+		t.Error("MaxAlerts field")
+	}
+	if c.MaxLogSize != 25*1024*1024 {
+		t.Error("MaxLogSize field")
 	}
 }
 
