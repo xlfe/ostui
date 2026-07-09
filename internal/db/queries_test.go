@@ -183,6 +183,42 @@ func TestGetConnections(t *testing.T) {
 	}
 }
 
+func TestGetConnectionsSince(t *testing.T) {
+	d := openTestDB(t)
+
+	base := time.Now().Truncate(time.Second)
+	events := []struct {
+		age  time.Duration
+		args string
+	}{
+		{2 * time.Hour, "old"},
+		{30 * time.Minute, "middle"},
+		{10 * time.Second, "new"},
+	}
+	for _, ev := range events {
+		err := d.InsertConnection(
+			base.Add(-ev.age).Format(time.RFC3339),
+			"peer:1.2.3.4", "allow", "tcp",
+			"127.0.0.1", "12345", "8.8.8.8", "dns.google", "443",
+			"1000", "9876", "/usr/bin/curl", ev.args, "/tmp", "rule",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := d.GetConnectionsSince(base.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("GetConnectionsSince failed: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 connections since cutoff, got %d", len(rows))
+	}
+	if rows[0].ProcessArgs != "new" || rows[1].ProcessArgs != "middle" {
+		t.Fatalf("expected newest rows first, got %+v", rows)
+	}
+}
+
 func TestGetConnectionsEmpty(t *testing.T) {
 	d := openTestDB(t)
 	rows, err := d.GetConnections(10)

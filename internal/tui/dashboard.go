@@ -41,8 +41,6 @@ func extractProcessName(path string) string {
 	return path
 }
 
-const maxRecentEvents = 500
-
 const (
 	topNProcesses = iota
 	topNDestinations
@@ -62,8 +60,8 @@ type dashboardModel struct {
 	topNPage     int
 	topNScroll   int
 	groupWindow  int
-	tickCount    int // increments each second for marquee scrolling
-	selectedConn int // cursor in grouped connections table
+	tickCount    int         // increments each second for marquee scrolling
+	selectedConn int         // cursor in grouped connections table
 	cachedGroups []connGroup // cached for selection
 }
 
@@ -77,10 +75,10 @@ func newDashboardModel(groupWindow int) *dashboardModel {
 	}
 }
 
-// loadFromDB seeds the recent events from the database on startup.
-// Temporarily widens the group window if needed so loaded events are visible.
+// loadFromDB seeds recent events for the largest dashboard horizon.
 func (m *dashboardModel) loadFromDB(database *db.DB) {
-	rows, err := database.GetConnections(maxRecentEvents)
+	cutoff := time.Now().Add(-time.Duration(m.maxGroupWindow()) * time.Second)
+	rows, err := database.GetConnectionsSince(cutoff)
 	if err != nil {
 		log.Printf("ERROR loadFromDB: %v", err)
 		return
@@ -128,26 +126,7 @@ func (m *dashboardModel) loadFromDB(database *db.DB) {
 			},
 		}
 		m.recentEvents = append(m.recentEvents, ev)
-	}
-
-	// If we loaded events, ensure the group window covers them.
-	if len(m.recentEvents) > 0 {
-		oldest := m.recentEvents[0]
-		age := time.Since(time.Unix(0, oldest.Unixnano))
-		ageSec := int(age.Seconds()) + 10 // small buffer
-		if ageSec > m.groupWindow {
-			// Snap to the smallest preset that covers the data.
-			for _, w := range groupWindows {
-				if w >= ageSec {
-					m.groupWindow = w
-					break
-				}
-			}
-			// If none big enough, use the actual age.
-			if m.groupWindow < ageSec {
-				m.groupWindow = ageSec
-			}
-		}
+		m.seenNanos[ev.Unixnano] = struct{}{}
 	}
 }
 
@@ -158,6 +137,16 @@ func parseUint32(s string) uint32 {
 }
 
 var groupWindows = []int{60, 300, 3600} // 60s, 5m, 60m
+
+func (m *dashboardModel) maxGroupWindow() int {
+	maxWindow := m.groupWindow
+	for _, w := range groupWindows {
+		if w > maxWindow {
+			maxWindow = w
+		}
+	}
+	return maxWindow
+}
 
 func (m *dashboardModel) cycleGroupWindow() {
 	for i, w := range groupWindows {
@@ -194,13 +183,23 @@ func (m *dashboardModel) updateStats(stats *pb.Statistics) {
 		m.seenNanos[ev.Unixnano] = struct{}{}
 		m.recentEvents = append(m.recentEvents, ev)
 	}
-	if len(m.recentEvents) > maxRecentEvents {
-		trim := len(m.recentEvents) - maxRecentEvents
-		for _, ev := range m.recentEvents[:trim] {
-			delete(m.seenNanos, ev.Unixnano)
+	m.trimRecentEvents(time.Now())
+}
+
+func (m *dashboardModel) trimRecentEvents(now time.Time) {
+	cutoff := now.Add(-time.Duration(m.maxGroupWindow()) * time.Second)
+	kept := m.recentEvents[:0]
+	for _, ev := range m.recentEvents {
+		if ev == nil {
+			continue
 		}
-		m.recentEvents = m.recentEvents[trim:]
+		if ev.Unixnano > 0 && time.Unix(0, ev.Unixnano).Before(cutoff) {
+			delete(m.seenNanos, ev.Unixnano)
+			continue
+		}
+		kept = append(kept, ev)
 	}
+	m.recentEvents = kept
 }
 
 func (m *dashboardModel) View() string {

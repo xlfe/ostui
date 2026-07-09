@@ -56,6 +56,25 @@ func (d *DB) GetConnections(limit int) ([]ConnectionRow, error) {
 	}
 	defer rows.Close()
 
+	return scanConnectionRows(rows)
+}
+
+// GetConnectionsSince returns connections at or after cutoff, newest first.
+func (d *DB) GetConnectionsSince(cutoff time.Time) ([]ConnectionRow, error) {
+	rows, err := d.conn.Query(
+		`SELECT time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule
+		 FROM connections WHERE datetime(time) >= datetime(?) ORDER BY datetime(time) DESC, rowid DESC`,
+		cutoff.Format(time.RFC3339),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	return scanConnectionRows(rows)
+}
+
+func scanConnectionRows(rows *sql.Rows) ([]ConnectionRow, error) {
 	var result []ConnectionRow
 	for rows.Next() {
 		var r ConnectionRow
