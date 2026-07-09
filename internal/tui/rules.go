@@ -731,21 +731,15 @@ func nixExportPath() string {
 func (m *rulesModel) exportNix() {
 	m.loadRules()
 
-	// Only export user-created rules, not system/daemon rules.
-	var userRules []db.RuleRow
-	for _, r := range m.allRules {
-		if r.Source == "user" && r.Duration == "always" {
-			userRules = append(userRules, r)
-		}
-	}
-	if len(userRules) == 0 {
-		m.statusMsg = "No permanent user rules to export"
+	candidateRules := nixExportCandidates(m.allRules)
+	if len(candidateRules) == 0 {
+		m.statusMsg = "No permanent rules to export"
 		m.statusTime = time.Now()
 		return
 	}
-	exportRules := dedupeNixRules(userRules)
+	exportRules := dedupeNixRules(candidateRules)
 	if len(exportRules) == 0 {
-		m.statusMsg = "No permanent user rules to export"
+		m.statusMsg = "No permanent rules to export"
 		m.statusTime = time.Now()
 		return
 	}
@@ -766,11 +760,11 @@ func (m *rulesModel) exportNix() {
 		return
 	}
 
-	skipped := len(userRules) - len(exportRules)
+	skipped := len(candidateRules) - len(exportRules)
 	if skipped > 0 {
-		m.statusMsg = fmt.Sprintf("Exported %d permanent user rules to %s (%d duplicates skipped)", len(exportRules), path, skipped)
+		m.statusMsg = fmt.Sprintf("Exported %d permanent rules to %s (%d duplicates skipped)", len(exportRules), path, skipped)
 	} else {
-		m.statusMsg = fmt.Sprintf("Exported %d permanent user rules to %s", len(exportRules), path)
+		m.statusMsg = fmt.Sprintf("Exported %d permanent rules to %s", len(exportRules), path)
 	}
 	m.statusTime = time.Now()
 }

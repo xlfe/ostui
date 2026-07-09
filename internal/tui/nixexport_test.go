@@ -12,6 +12,9 @@ func TestExportRulesToNixEmpty(t *testing.T) {
 	if !strings.Contains(out, "{\n}\n") {
 		t.Fatalf("expected empty attribute set, got:\n%s", out)
 	}
+	if !strings.Contains(out, "source comments come from ostui's local DB") {
+		t.Fatalf("expected source explanation in header:\n%s", out)
+	}
 }
 
 func TestExportRulesToNixSingleRule(t *testing.T) {
@@ -487,6 +490,96 @@ func TestExportNixSkipsRuntimeDurations(t *testing.T) {
 	}
 }
 
+func TestNixExportCandidatesIncludePermanentDaemonRules(t *testing.T) {
+	rules := []db.RuleRow{
+		{
+			Name: "system-permanent", Source: "system", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "system.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "user-permanent", Source: "user", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "user.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "legacy-permanent", Source: "", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "legacy.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "runtime-permanent", Source: "runtime", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "runtime.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "system-temp", Source: "system", Enabled: "true", Action: "allow", Duration: "until restart",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "temp.example", Precedence: "false", Nolog: "false",
+		},
+	}
+
+	candidates := nixExportCandidates(rules)
+
+	if len(candidates) != 3 {
+		t.Fatalf("expected 3 permanent non-runtime candidates, got %d", len(candidates))
+	}
+	got := map[string]bool{}
+	for _, r := range candidates {
+		got[r.Name] = true
+	}
+	for _, name := range []string{"system-permanent", "user-permanent", "legacy-permanent"} {
+		if !got[name] {
+			t.Fatalf("expected %s to be exportable, got %+v", name, candidates)
+		}
+	}
+	for _, name := range []string{"runtime-permanent", "system-temp"} {
+		if got[name] {
+			t.Fatalf("did not expect %s to be exportable, got %+v", name, candidates)
+		}
+	}
+}
+
+func TestExportRulesToNixAddsSourceComments(t *testing.T) {
+	rules := []db.RuleRow{
+		{
+			Node: "unix:local", Name: "system-rule", Source: "system", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "system.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Node: "unix:local", Name: "user-rule", Source: "user", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "user.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Node: "unix:local", Name: "legacy-rule", Source: "", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "legacy.example", Precedence: "false", Nolog: "false",
+		},
+		{
+			Node: "unix:local", Name: "runtime-rule", Source: "runtime", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "runtime.example", Precedence: "false", Nolog: "false",
+		},
+	}
+
+	out := ExportRulesToNix(rules)
+
+	for _, want := range []string{
+		"  # source: system, node: unix:local\n",
+		"  # source: user, node: unix:local\n",
+		"  # source: unknown, node: unix:local\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected source comment %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "runtime-rule") || strings.Contains(out, "source: runtime") {
+		t.Fatalf("runtime source should not be exported:\n%s", out)
+	}
+}
+
 func TestExportNixProcessComment(t *testing.T) {
 	rules := []db.RuleRow{
 		{
@@ -504,7 +597,7 @@ func TestExportNixProcessComment(t *testing.T) {
 	}
 }
 
-func TestExportNixNoCommentForNonNixPath(t *testing.T) {
+func TestExportNixNoProcessCommentForNonNixPath(t *testing.T) {
 	rules := []db.RuleRow{
 		{
 			Name: "allow-curl", Enabled: "true", Action: "allow", Duration: "always",
@@ -515,12 +608,12 @@ func TestExportNixNoCommentForNonNixPath(t *testing.T) {
 
 	out := ExportRulesToNix(rules)
 
-	if strings.Contains(out, "  #") {
-		t.Fatalf("should not add comment for non-nix path:\n%s", out)
+	if strings.Contains(out, "  # curl\n") {
+		t.Fatalf("should not add process comment for non-nix path:\n%s", out)
 	}
 }
 
-func TestExportNixNoCommentForNonProcessOperand(t *testing.T) {
+func TestExportNixNoProcessCommentForNonProcessOperand(t *testing.T) {
 	rules := []db.RuleRow{
 		{
 			Name: "allow-host", Enabled: "true", Action: "allow", Duration: "always",
@@ -531,8 +624,8 @@ func TestExportNixNoCommentForNonProcessOperand(t *testing.T) {
 
 	out := ExportRulesToNix(rules)
 
-	if strings.Contains(out, "  #") {
-		t.Fatalf("should not add comment for non-process operand:\n%s", out)
+	if strings.Contains(out, "  # allow-host\n") || strings.Contains(out, "  # example.com\n") {
+		t.Fatalf("should not add process comment for non-process operand:\n%s", out)
 	}
 }
 
