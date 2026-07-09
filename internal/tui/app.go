@@ -440,6 +440,7 @@ func (a *App) renderHelp() string {
 		{"Rules:", ""},
 		{"t", "Toggle enable/disable"},
 		{"d", "Delete rule"},
+		{"y", "Yank rule as Nix"},
 		{"x", "Export rules to Nix"},
 		{"", ""},
 		{"Prompt:", ""},

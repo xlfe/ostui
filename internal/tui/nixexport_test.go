@@ -580,6 +580,28 @@ func TestExportRulesToNixAddsSourceComments(t *testing.T) {
 	}
 }
 
+func TestExportRuleToNixIncludesSelectedRuntimeRule(t *testing.T) {
+	rule := db.RuleRow{
+		Node: "unix:local", Name: "runtime-rule", Source: "runtime", Enabled: "true", Action: "deny", Duration: "until restart",
+		OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+		OpData: "runtime.example", Precedence: "false", Nolog: "false",
+	}
+
+	out := ExportRuleToNix(rule)
+
+	for _, want := range []string{
+		"selected rule without bulk-export filtering",
+		"  # source: runtime, node: unix:local\n",
+		"runtime-rule = {",
+		`duration = "until restart";`,
+		`data = "runtime.example";`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in single-rule export:\n%s", want, out)
+		}
+	}
+}
+
 func TestExportNixProcessComment(t *testing.T) {
 	rules := []db.RuleRow{
 		{

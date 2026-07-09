@@ -2,7 +2,9 @@ package tui
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -187,6 +189,58 @@ func TestAppRoutesKeysToActiveRulesFilter(t *testing.T) {
 	}
 	if updated.activeTab != tabRules {
 		t.Fatalf("expected active tab to remain rules, got %d", updated.activeTab)
+	}
+}
+
+func TestRulesModelYankRuleCopiesSelectedRuleToClipboard(t *testing.T) {
+	d := openTestDB(t)
+	eb := testEventBus()
+	m := newRulesModel(d, eb)
+
+	insertFilterRule(t, d, "allow-curl", "allow", "always", "process.path", "/usr/bin/curl", "user")
+	insertFilterRule(t, d, "deny-runtime", "deny", "until restart", "dest.host", "runtime.example", "runtime")
+
+	m.loadRules()
+	for i, r := range m.rules {
+		if r.Name == "deny-runtime" {
+			m.cursor = i
+			break
+		}
+	}
+
+	cmd := m.Update(keyPress("y"))
+	if cmd == nil {
+		t.Fatal("expected yank to return clipboard command")
+	}
+
+	copied := fmt.Sprint(cmd())
+	for _, want := range []string{
+		"deny-runtime = {",
+		"source: runtime, node: unix:local",
+		`action = "deny";`,
+		`duration = "until restart";`,
+		`data = "runtime.example";`,
+	} {
+		if !strings.Contains(copied, want) {
+			t.Fatalf("expected clipboard content to contain %q:\n%s", want, copied)
+		}
+	}
+	if !strings.Contains(m.statusMsg, "Yanked Nix for deny-runtime") {
+		t.Fatalf("expected yank status message, got %q", m.statusMsg)
+	}
+}
+
+func TestRulesModelYankRuleWithoutSelection(t *testing.T) {
+	d := openTestDB(t)
+	eb := testEventBus()
+	m := newRulesModel(d, eb)
+
+	cmd := m.Update(keyPress("y"))
+	if cmd != nil {
+		t.Fatal("expected no clipboard command without selected rule")
+	}
+	if m.statusMsg != "No rule selected to yank" {
+		t.Fatalf("expected no-selection status, got %q", m.statusMsg)
 	}
 }
 

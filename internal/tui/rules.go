@@ -394,6 +394,8 @@ func (m *rulesModel) Update(msg tea.Msg) tea.Cmd {
 			if len(m.rules) > 0 {
 				m.confirmDel = true
 			}
+		case key.Matches(msg, keys.Yank):
+			return m.yankRule()
 		case key.Matches(msg, keys.Export):
 			m.exportNix()
 		}
@@ -769,6 +771,19 @@ func (m *rulesModel) exportNix() {
 	m.statusTime = time.Now()
 }
 
+func (m *rulesModel) yankRule() tea.Cmd {
+	if len(m.rules) == 0 || m.cursor >= len(m.rules) {
+		m.statusMsg = "No rule selected to yank"
+		m.statusTime = time.Now()
+		return nil
+	}
+
+	r := m.rules[m.cursor]
+	m.statusMsg = fmt.Sprintf("Yanked Nix for %s to clipboard", r.Name)
+	m.statusTime = time.Now()
+	return tea.SetClipboard(ExportRuleToNix(r))
+}
+
 // --- View ---
 
 func (m *rulesModel) View() string {
@@ -878,7 +893,7 @@ func (m *rulesModel) View() string {
 	}
 
 	footer := lipgloss.NewStyle().Foreground(colorDim).Render(
-		"  [/] filter  [a]dd  [e]dit  [t]oggle  [d]elete  [x] export nix  [↑↓] navigate")
+		"  [/] filter  [a]dd  [e]dit  [t]oggle  [d]elete  [y] yank nix  [x] export nix  [↑↓] navigate")
 	if m.confirmDel && m.cursor < len(m.rules) {
 		footer = lipgloss.NewStyle().Foreground(colorRed).Bold(true).Render(
 			fmt.Sprintf("  Delete '%s'? [y] confirm / any key cancel", m.rules[m.cursor].Name))

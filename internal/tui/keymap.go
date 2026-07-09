@@ -19,6 +19,7 @@ type keyMap struct {
 	Edit     key.Binding
 	Delete   key.Binding
 	Toggle   key.Binding
+	Yank     key.Binding
 	Tab      key.Binding
 	ShiftTab key.Binding
 	Space    key.Binding
@@ -42,6 +43,7 @@ var keys = keyMap{
 	Edit:     key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "Edit")),
 	Delete:   key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "Delete")),
 	Toggle:   key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "Toggle")),
+	Yank:     key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "Yank Nix")),
 	Tab:      key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "Next")),
 	ShiftTab: key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "Prev")),
 	Space:    key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "Select")),
