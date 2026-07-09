@@ -126,12 +126,7 @@ func TestMatchTargetsAllEntries(t *testing.T) {
 	}
 }
 
-func findMatchTarget(operand string) *struct {
-	label   string
-	opType  string
-	operand string
-	dataFn  func(*pb.Connection) string
-} {
+func findMatchTarget(operand string) *matchTarget {
 	for i := range matchTargets {
 		if matchTargets[i].operand == operand {
 			return &matchTargets[i]
@@ -148,12 +143,88 @@ func TestMatchTargetProcessPath(t *testing.T) {
 	}
 }
 
+func TestMatchTargetProcessPathUsesNixStoreRegex(t *testing.T) {
+	path := "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-python3-3.12.13/bin/python3.12"
+	conn := &pb.Connection{ProcessPath: path}
+
+	op := matchTargetOperator(targetProcessPath, conn)
+
+	if op.opType != "regexp" {
+		t.Fatalf("expected regexp opType for Nix store process path, got %q", op.opType)
+	}
+	if op.operand != "process.path" {
+		t.Fatalf("expected process.path operand, got %q", op.operand)
+	}
+	want := `^/nix/store/[a-z0-9]{32}-python3-3\.12\.13/bin/python3\.12$`
+	if op.data != want {
+		t.Fatalf("expected Nix regex %q, got %q", want, op.data)
+	}
+	if strings.Contains(op.data, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected regex to omit concrete store hash, got %q", op.data)
+	}
+}
+
+func TestDisplayProcessPathStripsNixStoreHash(t *testing.T) {
+	path := "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-curl-8.10.1/bin/curl"
+	want := "/nix/store/*-curl-8.10.1/bin/curl"
+	if got := displayProcessPath(path); got != want {
+		t.Fatalf("expected display path %q, got %q", want, got)
+	}
+	if got := displayProcessPath("/usr/bin/curl"); got != "/usr/bin/curl" {
+		t.Fatalf("expected non-Nix path unchanged, got %q", got)
+	}
+}
+
+func TestPromptViewShowsHashlessNixStorePath(t *testing.T) {
+	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	conn := sampleConnection()
+	conn.ProcessPath = "/nix/store/" + hash + "-curl-8.10.1/bin/curl"
+	conn.ProcessArgs = []string{conn.ProcessPath, "https://example.com"}
+	m := newPromptModel("deny", "always", 30, nil)
+	m.width = 100
+	m.height = 40
+	m.Show(&bus.PromptRequest{
+		Connection: conn,
+		ResponseCh: make(chan *pb.Rule, 1),
+	})
+
+	view := m.View()
+
+	if !strings.Contains(view, "/nix/store/*-curl-8.10.1/bin/curl") {
+		t.Fatalf("expected hashless Nix path in prompt view:\n%s", view)
+	}
+	if strings.Contains(view, hash) {
+		t.Fatalf("did not expect concrete Nix store hash in default prompt view:\n%s", view)
+	}
+}
+
 func TestMatchTargetProcessCommand(t *testing.T) {
 	conn := &pb.Connection{ProcessArgs: []string{"/bin/cmd", "--flag", "value"}}
 	mt := findMatchTarget("process.command")
 	got := mt.dataFn(conn)
 	if got != "/bin/cmd --flag value" {
 		t.Fatalf("expected '/bin/cmd --flag value', got %q", got)
+	}
+}
+
+func TestMatchTargetProcessCommandUsesNixStoreRegex(t *testing.T) {
+	path := "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-python3-3.12.13/bin/python3.12"
+	conn := &pb.Connection{ProcessArgs: []string{path, "-m", "http.server"}}
+
+	op := matchTargetOperator(targetProcessCommand, conn)
+
+	if op.opType != "regexp" {
+		t.Fatalf("expected regexp opType for Nix store command, got %q", op.opType)
+	}
+	if op.operand != "process.command" {
+		t.Fatalf("expected process.command operand, got %q", op.operand)
+	}
+	want := `^/nix/store/[a-z0-9]{32}-python3-3\.12\.13/bin/python3\.12 -m http\.server$`
+	if op.data != want {
+		t.Fatalf("expected Nix command regex %q, got %q", want, op.data)
+	}
+	if strings.Contains(op.data, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected command regex to omit concrete store hash, got %q", op.data)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,19 +25,28 @@ const matchTargetCount = 12
 
 // Named indices into matchTargets for default selections.
 const (
-	targetProcessPath = 0
-	targetDestPort    = 3
-	targetDestIP      = 4
-	targetDestHost    = 5
+	targetProcessPath    = 0
+	targetProcessCommand = 1
+	targetDestPort       = 3
+	targetDestIP         = 4
+	targetDestHost       = 5
 )
 
-// Match target options for rule creation.
-var matchTargets = [matchTargetCount]struct {
+type matchTarget struct {
 	label   string
 	opType  string
 	operand string
 	dataFn  func(*pb.Connection) string
-}{
+}
+
+type matchOperator struct {
+	opType  string
+	operand string
+	data    string
+}
+
+// Match target options for rule creation.
+var matchTargets = [matchTargetCount]matchTarget{
 	{"from this executable", "simple", "process.path", func(c *pb.Connection) string { return c.ProcessPath }},
 	{"from this command line", "simple", "process.command", func(c *pb.Connection) string { return strings.Join(c.ProcessArgs, " ") }},
 	{"from this CWD", "simple", "process.cwd", func(c *pb.Connection) string { return c.ProcessCwd }},
@@ -52,6 +62,8 @@ var matchTargets = [matchTargetCount]struct {
 }
 
 var durations = []string{"once", "30s", "5m", "15m", "30m", "1h", "12h", "until restart", "always"}
+
+var nixStoreFullPathRe = regexp.MustCompile(`^/nix/store/([a-z0-9]{32})-([^/]+)(/.*)?$`)
 
 // ruleCreatedMsg signals that a rule was created from the prompt and
 // the rules list should be refreshed.
@@ -103,27 +115,27 @@ func (m *promptModel) Show(req *bus.PromptRequest) {
 
 	// Default-check executable and host when they have data.
 	conn := req.Connection
-	if d := matchTargets[targetProcessPath].dataFn(conn); d != "" && d != "0" {
+	if d := matchTargetData(targetProcessPath, conn); d != "" && d != "0" {
 		m.targetCursor = targetProcessPath
 		m.targetChecked[targetProcessPath] = true
 	}
-	if d := matchTargets[targetDestHost].dataFn(conn); d != "" && d != "0" {
+	if d := matchTargetData(targetDestHost, conn); d != "" && d != "0" {
 		m.targetChecked[targetDestHost] = true
 	}
 	if isInterpreterProcess(conn.ProcessPath) {
 		if !m.targetChecked[targetDestHost] {
-			if d := matchTargets[targetDestIP].dataFn(conn); d != "" && d != "0" {
+			if d := matchTargetData(targetDestIP, conn); d != "" && d != "0" {
 				m.targetChecked[targetDestIP] = true
 			}
 		}
-		if d := matchTargets[targetDestPort].dataFn(conn); d != "" && d != "0" {
+		if d := matchTargetData(targetDestPort, conn); d != "" && d != "0" {
 			m.targetChecked[targetDestPort] = true
 		}
 	}
 	// If no default had data, fall back to the first visible target.
 	if !anyCheckedTarget(m.targetChecked) {
-		for i, t := range matchTargets {
-			if d := t.dataFn(conn); d != "" && d != "0" {
+		for i := range matchTargets {
+			if d := matchTargetData(i, conn); d != "" && d != "0" {
 				m.targetCursor = i
 				m.targetChecked[i] = true
 				break
@@ -149,7 +161,7 @@ func (m *promptModel) nextVisibleTarget() int {
 	conn := m.request.Connection
 	for step := 1; step < len(matchTargets); step++ {
 		idx := (m.targetCursor + step) % len(matchTargets)
-		data := matchTargets[idx].dataFn(conn)
+		data := matchTargetData(idx, conn)
 		if data != "" && data != "0" {
 			return idx
 		}
@@ -166,7 +178,7 @@ func (m *promptModel) prevVisibleTarget() int {
 	conn := m.request.Connection
 	for step := 1; step < len(matchTargets); step++ {
 		idx := (m.targetCursor - step + len(matchTargets)) % len(matchTargets)
-		data := matchTargets[idx].dataFn(conn)
+		data := matchTargetData(idx, conn)
 		if data != "" && data != "0" {
 			return idx
 		}
@@ -243,7 +255,7 @@ func (m *promptModel) checkedTargets() []int {
 		if !checked {
 			continue
 		}
-		data := matchTargets[i].dataFn(m.request.Connection)
+		data := matchTargetData(i, m.request.Connection)
 		if data == "" || data == "0" {
 			continue
 		}
@@ -272,31 +284,30 @@ func (m *promptModel) respond(action string) tea.Cmd {
 
 	if len(checked) == 1 {
 		// Simple rule — single condition.
-		t := matchTargets[checked[0]]
+		t := matchTargetOperator(checked[0], conn)
 		op = &pb.Operator{
 			Type:    t.opType,
 			Operand: t.operand,
-			Data:    t.dataFn(conn),
+			Data:    t.data,
 		}
 		dbOpType = t.opType
 		dbOpOperand = t.operand
-		dbOpData = t.dataFn(conn)
+		dbOpData = t.data
 	} else {
 		// Compound rule — list of conditions (AND).
 		var subs []*pb.Operator
 		var jsonSubs []subOperator
 		for _, idx := range checked {
-			t := matchTargets[idx]
-			data := t.dataFn(conn)
+			t := matchTargetOperator(idx, conn)
 			subs = append(subs, &pb.Operator{
 				Type:    t.opType,
 				Operand: t.operand,
-				Data:    data,
+				Data:    t.data,
 			})
 			jsonSubs = append(jsonSubs, subOperator{
 				Type:    t.opType,
 				Operand: t.operand,
-				Data:    data,
+				Data:    t.data,
 			})
 		}
 		op = &pb.Operator{
@@ -378,6 +389,89 @@ func anyCheckedTarget(targets [matchTargetCount]bool) bool {
 	return false
 }
 
+func matchTargetData(idx int, conn *pb.Connection) string {
+	return matchTargetOperator(idx, conn).data
+}
+
+func matchTargetOperator(idx int, conn *pb.Connection) matchOperator {
+	t := matchTargets[idx]
+	data := t.dataFn(conn)
+	if idx == targetProcessPath {
+		if pattern, ok := nixStoreProcessPathPattern(data); ok {
+			return matchOperator{opType: "regexp", operand: t.operand, data: pattern}
+		}
+	}
+	if idx == targetProcessCommand {
+		if pattern, ok := nixStoreProcessCommandPattern(conn.ProcessArgs); ok {
+			return matchOperator{opType: "regexp", operand: t.operand, data: pattern}
+		}
+	}
+	return matchOperator{opType: t.opType, operand: t.operand, data: data}
+}
+
+func nixStoreProcessPathPattern(path string) (string, bool) {
+	fragment, ok := nixStoreProcessPathPatternFragment(path)
+	if !ok {
+		return "", false
+	}
+	return `^` + fragment + `$`, true
+}
+
+func nixStoreProcessPathPatternFragment(path string) (string, bool) {
+	m := nixStoreFullPathRe.FindStringSubmatch(path)
+	if len(m) == 0 {
+		return "", false
+	}
+	nameAndRest := m[2] + m[3]
+	return `/nix/store/[a-z0-9]{32}-` + regexp.QuoteMeta(nameAndRest), true
+}
+
+func nixStoreProcessCommandPattern(args []string) (string, bool) {
+	if len(args) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(args))
+	hasNixPath := false
+	for _, arg := range args {
+		if fragment, ok := nixStoreProcessPathPatternFragment(arg); ok {
+			parts = append(parts, fragment)
+			hasNixPath = true
+			continue
+		}
+		parts = append(parts, regexp.QuoteMeta(arg))
+	}
+	if !hasNixPath {
+		return "", false
+	}
+	return `^` + strings.Join(parts, " ") + `$`, true
+}
+
+func displayProcessPath(path string) string {
+	if display, ok := nixStoreHashlessPath(path); ok {
+		return display
+	}
+	return path
+}
+
+func displayProcessArgs(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	displayArgs := make([]string, 0, len(args))
+	for _, arg := range args {
+		displayArgs = append(displayArgs, displayProcessPath(arg))
+	}
+	return strings.Join(displayArgs, " ")
+}
+
+func nixStoreHashlessPath(path string) (string, bool) {
+	m := nixStoreFullPathRe.FindStringSubmatch(path)
+	if len(m) == 0 {
+		return "", false
+	}
+	return "/nix/store/*-" + m[2] + m[3], true
+}
+
 func (m *promptModel) View() string {
 	if !m.active || m.request == nil {
 		return ""
@@ -408,9 +502,10 @@ func (m *promptModel) View() string {
 	}
 
 	// Process info.
+	processPath := displayProcessPath(conn.ProcessPath)
 	info := strings.Join([]string{
-		promptLabelStyle.Render("Process:") + "  " + promptValueStyle.Render(trunc(conn.ProcessPath)),
-		promptLabelStyle.Render("Args:") + "     " + promptValueStyle.Render(trunc(strings.Join(conn.ProcessArgs, " "))),
+		promptLabelStyle.Render("Process:") + "  " + promptValueStyle.Render(trunc(processPath)),
+		promptLabelStyle.Render("Args:") + "     " + promptValueStyle.Render(trunc(displayProcessArgs(conn.ProcessArgs))),
 		promptLabelStyle.Render("PID:") + "      " + promptValueStyle.Render(fmt.Sprintf("%d", conn.ProcessId)) +
 			"    " + promptLabelStyle.Render("UID:") + " " + promptValueStyle.Render(fmt.Sprintf("%d", conn.UserId)),
 		promptLabelStyle.Render("Dst:") + "      " + promptValueStyle.Render(trunc(fmt.Sprintf("%s (%s)", conn.DstIp, conn.DstHost))),
@@ -419,6 +514,9 @@ func (m *promptModel) View() string {
 	}, "\n")
 
 	if m.showDetails {
+		if processPath != conn.ProcessPath {
+			info += "\n" + promptLabelStyle.Render("Full path:") + " " + promptValueStyle.Render(trunc(conn.ProcessPath))
+		}
 		info += "\n" + promptLabelStyle.Render("CWD:") + "      " + promptValueStyle.Render(trunc(conn.ProcessCwd))
 		info += "\n" + promptLabelStyle.Render("Src:") + "      " + promptValueStyle.Render(fmt.Sprintf("%s:%d", conn.SrcIp, conn.SrcPort))
 		for k, v := range conn.ProcessChecksums {
@@ -446,7 +544,7 @@ func (m *promptModel) View() string {
 	// Match target selector (multi-select with checkboxes).
 	var targetLines []string
 	for i, t := range matchTargets {
-		data := t.dataFn(conn)
+		data := matchTargetData(i, conn)
 		if data == "" || data == "0" {
 			continue
 		}

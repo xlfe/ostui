@@ -452,6 +452,66 @@ func TestRespondCompoundRuleProcessAndHost(t *testing.T) {
 	}
 }
 
+func TestRespondNixProcessPathUsesHashlessRegex(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	d, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open DB: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	conn := sampleConnection()
+	conn.ProcessPath = "/nix/store/" + hash + "-python3-3.12.13/bin/python3.12"
+
+	m := newPromptModel("deny", "always", 30, d)
+
+	responseCh := make(chan *pb.Rule, 1)
+	m.Show(&bus.PromptRequest{
+		Connection: conn,
+		NodeAddr:   "unix:local",
+		ResponseCh: responseCh,
+	})
+
+	m.respond("deny")
+
+	rule := <-responseCh
+	if rule.Operator.Type != "list" {
+		t.Fatalf("expected list operator, got %q", rule.Operator.Type)
+	}
+	if len(rule.Operator.List) < 1 {
+		t.Fatal("expected process sub-operator")
+	}
+	procOp := rule.Operator.List[0]
+	if procOp.Type != "regexp" {
+		t.Fatalf("expected Nix process path to use regexp, got %q", procOp.Type)
+	}
+	if procOp.Operand != "process.path" {
+		t.Fatalf("expected process.path operand, got %q", procOp.Operand)
+	}
+	want := `^/nix/store/[a-z0-9]{32}-python3-3\.12\.13/bin/python3\.12$`
+	if procOp.Data != want {
+		t.Fatalf("expected Nix regex %q, got %q", want, procOp.Data)
+	}
+	if strings.Contains(procOp.Data, hash) {
+		t.Fatalf("expected regex to omit concrete store hash, got %q", procOp.Data)
+	}
+
+	rules, err := d.GetRules("")
+	if err != nil {
+		t.Fatalf("GetRules failed: %v", err)
+	}
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 DB rule, got %d", len(rules))
+	}
+	if !strings.Contains(rules[0].OpData, `"type":"regexp"`) {
+		t.Fatalf("expected cached rule to include regexp sub-operator, got %q", rules[0].OpData)
+	}
+	if strings.Contains(rules[0].OpData, hash) {
+		t.Fatalf("expected cached rule to omit concrete store hash, got %q", rules[0].OpData)
+	}
+}
+
 func TestRespondCompoundRuleThreeConditions(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	d, err := db.Open(dbPath)
