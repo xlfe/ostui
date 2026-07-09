@@ -45,3 +45,29 @@ func TestNotifyRuleRequestFallsBackToIP(t *testing.T) {
 		t.Fatal("expected non-nil cmd")
 	}
 }
+
+func TestParseNotifyID(t *testing.T) {
+	id, err := parseNotifyID("42\n")
+	if err != nil {
+		t.Fatalf("parseNotifyID failed: %v", err)
+	}
+	if id != 42 {
+		t.Fatalf("expected id 42, got %d", id)
+	}
+}
+
+func TestParseNotifyIDEmpty(t *testing.T) {
+	id, err := parseNotifyID("")
+	if err != nil {
+		t.Fatalf("parseNotifyID empty failed: %v", err)
+	}
+	if id != 0 {
+		t.Fatalf("expected id 0, got %d", id)
+	}
+}
+
+func TestParseNotifyIDInvalid(t *testing.T) {
+	if _, err := parseNotifyID("not-an-id"); err == nil {
+		t.Fatal("expected invalid notification id to fail")
+	}
+}

@@ -40,10 +40,10 @@ type quitMsg struct{}
 
 // App is the top-level bubbletea model.
 type App struct {
-	cfg      *config.Config
-	bus      *bus.EventBus
-	db       *db.DB
-	program  *tea.Program
+	cfg     *config.Config
+	bus     *bus.EventBus
+	db      *db.DB
+	program *tea.Program
 
 	width, height int
 	activeTab     int
@@ -57,6 +57,8 @@ type App struct {
 	alerts    *alertsModel
 	prompt    *promptModel
 	status    statusBarModel
+
+	activePromptNotificationID uint32
 }
 
 // New creates the TUI application.
@@ -168,18 +170,32 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case promptMsg:
 		req := bus.PromptRequest(msg)
+		closeOldNotification := dismissDesktopNotification(a.activePromptNotificationID)
+		a.activePromptNotificationID = 0
 		a.prompt.Show(&req)
 		// Only start a new tick chain if one isn't already running (i.e. app
 		// is blurred and no prior prompt was active). Starting a second chain
 		// while focused causes the countdown to decrement twice per second.
 		if !a.focused {
-			return a, tea.Batch(tickCmd(), notifyRuleRequest(&req))
+			return a, tea.Batch(closeOldNotification, tickCmd(), notifyRuleRequest(&req))
 		}
-		return a, notifyRuleRequest(&req)
+		return a, tea.Batch(closeOldNotification, notifyRuleRequest(&req))
 
 	case ruleCreatedMsg:
 		// A rule was created from the prompt — refresh the rules list.
 		a.rules.loadRules()
+		id := a.activePromptNotificationID
+		a.activePromptNotificationID = 0
+		return a, dismissDesktopNotification(id)
+
+	case promptNotificationMsg:
+		if msg.ID == 0 {
+			return a, nil
+		}
+		if !a.prompt.active {
+			return a, dismissDesktopNotification(msg.ID)
+		}
+		a.activePromptNotificationID = msg.ID
 		return a, nil
 
 	case alertMsg:
