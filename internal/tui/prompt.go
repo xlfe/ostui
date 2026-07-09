@@ -14,8 +14,8 @@ import (
 
 	"github.com/safedoor/ostui/internal/bus"
 	"github.com/safedoor/ostui/internal/db"
-	pb "github.com/safedoor/ostui/proto/protocol"
 	"github.com/safedoor/ostui/internal/tui/components"
+	pb "github.com/safedoor/ostui/proto/protocol"
 )
 
 var ruleNameCounter atomic.Uint64
@@ -25,6 +25,8 @@ const matchTargetCount = 12
 // Named indices into matchTargets for default selections.
 const (
 	targetProcessPath = 0
+	targetDestPort    = 3
+	targetDestIP      = 4
 	targetDestHost    = 5
 )
 
@@ -56,13 +58,13 @@ var durations = []string{"once", "30s", "5m", "15m", "30m", "1h", "12h", "until 
 type ruleCreatedMsg struct{}
 
 type promptModel struct {
-	active    bool
-	request   *bus.PromptRequest
-	width     int
-	height    int
+	active  bool
+	request *bus.PromptRequest
+	width   int
+	height  int
 
 	selectedDuration int
-	targetCursor     int              // which target the cursor is on
+	targetCursor     int                    // which target the cursor is on
 	targetChecked    [matchTargetCount]bool // which targets are checked (multi-select)
 	countdown        int
 	showDetails      bool
@@ -108,8 +110,18 @@ func (m *promptModel) Show(req *bus.PromptRequest) {
 	if d := matchTargets[targetDestHost].dataFn(conn); d != "" && d != "0" {
 		m.targetChecked[targetDestHost] = true
 	}
-	// If neither had data, fall back to the first visible target.
-	if !m.targetChecked[targetProcessPath] && !m.targetChecked[targetDestHost] {
+	if isInterpreterProcess(conn.ProcessPath) {
+		if !m.targetChecked[targetDestHost] {
+			if d := matchTargets[targetDestIP].dataFn(conn); d != "" && d != "0" {
+				m.targetChecked[targetDestIP] = true
+			}
+		}
+		if d := matchTargets[targetDestPort].dataFn(conn); d != "" && d != "0" {
+			m.targetChecked[targetDestPort] = true
+		}
+	}
+	// If no default had data, fall back to the first visible target.
+	if !anyCheckedTarget(m.targetChecked) {
 		for i, t := range matchTargets {
 			if d := t.dataFn(conn); d != "" && d != "0" {
 				m.targetCursor = i
@@ -313,13 +325,15 @@ func (m *promptModel) respond(action string) tea.Cmd {
 		log.Fatalf("FATAL: prompt ResponseCh blocked for 5s, rule %s lost — daemon will not receive user decision", rule.Name)
 	}
 
-	// Persist rule to local database so it appears in the rules list.
+	// Persist only permanent prompt rules. Runtime durations such as
+	// "until restart" belong to the daemon and should not survive restarts
+	// through ostui's local cache.
 	nodeAddr := m.request.NodeAddr
 	if nodeAddr == "" {
 		nodeAddr = "unix:local"
 	}
 	created := time.Now().Format(time.RFC3339)
-	if m.database != nil {
+	if m.database != nil && rule.Duration == "always" {
 		if err := m.database.InsertRule(
 			nodeAddr, rule.Name, "true", "false",
 			rule.Action, rule.Duration, dbOpType, "false",
@@ -329,12 +343,37 @@ func (m *promptModel) respond(action string) tea.Cmd {
 		} else {
 			log.Printf("Prompt rule persisted: %s (action=%s duration=%s node=%s)", rule.Name, rule.Action, rule.Duration, nodeAddr)
 		}
+	} else if m.database != nil {
+		log.Printf("Prompt rule not persisted because duration is runtime-only: %s (action=%s duration=%s node=%s)", rule.Name, rule.Action, rule.Duration, nodeAddr)
 	}
 
 	m.active = false
 	m.request = nil
 
 	return func() tea.Msg { return ruleCreatedMsg{} }
+}
+
+func isInterpreterProcess(path string) bool {
+	base := strings.TrimPrefix(strings.ToLower(extractProcessName(path)), ".")
+	switch {
+	case strings.HasPrefix(base, "python"):
+		return true
+	case base == "java" || base == "node" || base == "nodejs":
+		return true
+	case base == "gcloud" || base == "gsutil" || base == "terraform" || base == "kubectl":
+		return true
+	default:
+		return false
+	}
+}
+
+func anyCheckedTarget(targets [matchTargetCount]bool) bool {
+	for _, checked := range targets {
+		if checked {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *promptModel) View() string {

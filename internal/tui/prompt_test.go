@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/safedoor/ostui/internal/bus"
 	pb "github.com/safedoor/ostui/proto/protocol"
 )
 
@@ -241,8 +242,8 @@ func TestNewPromptModel(t *testing.T) {
 
 func TestNewPromptModelDurationIndex(t *testing.T) {
 	tests := []struct {
-		dur      string
-		wantIdx  int
+		dur     string
+		wantIdx int
 	}{
 		{"once", 0},
 		{"30s", 1},
@@ -262,6 +263,70 @@ func TestNewPromptModelDurationIndex(t *testing.T) {
 				t.Errorf("selectedDuration for %q = %d, want %d", tt.dur, m.selectedDuration, tt.wantIdx)
 			}
 		})
+	}
+}
+
+func TestPromptDefaultsProcessAndHostForNormalProcess(t *testing.T) {
+	m := newPromptModel("deny", "always", 30, nil)
+	m.Show(&bus.PromptRequest{
+		Connection: sampleConnection(),
+		ResponseCh: make(chan *pb.Rule, 1),
+	})
+
+	if !m.targetChecked[targetProcessPath] {
+		t.Fatal("expected process.path to be checked")
+	}
+	if !m.targetChecked[targetDestHost] {
+		t.Fatal("expected dest.host to be checked")
+	}
+	if m.targetChecked[targetDestPort] {
+		t.Fatal("did not expect dest.port checked for normal process")
+	}
+}
+
+func TestPromptDefaultsInterpreterIncludesPort(t *testing.T) {
+	conn := sampleConnection()
+	conn.ProcessPath = "/nix/store/hash-python3-3.13.0/bin/python3"
+
+	m := newPromptModel("deny", "always", 30, nil)
+	m.Show(&bus.PromptRequest{
+		Connection: conn,
+		ResponseCh: make(chan *pb.Rule, 1),
+	})
+
+	if !m.targetChecked[targetProcessPath] {
+		t.Fatal("expected process.path to be checked")
+	}
+	if !m.targetChecked[targetDestHost] {
+		t.Fatal("expected dest.host to be checked")
+	}
+	if !m.targetChecked[targetDestPort] {
+		t.Fatal("expected dest.port to be checked for interpreter process")
+	}
+}
+
+func TestPromptDefaultsInterpreterUsesIPWhenHostMissing(t *testing.T) {
+	conn := sampleConnection()
+	conn.ProcessPath = "/usr/bin/node"
+	conn.DstHost = ""
+
+	m := newPromptModel("deny", "always", 30, nil)
+	m.Show(&bus.PromptRequest{
+		Connection: conn,
+		ResponseCh: make(chan *pb.Rule, 1),
+	})
+
+	if !m.targetChecked[targetProcessPath] {
+		t.Fatal("expected process.path to be checked")
+	}
+	if !m.targetChecked[targetDestIP] {
+		t.Fatal("expected dest.ip to be checked when host is missing")
+	}
+	if !m.targetChecked[targetDestPort] {
+		t.Fatal("expected dest.port to be checked for interpreter process")
+	}
+	if m.targetChecked[targetDestHost] {
+		t.Fatal("did not expect dest.host checked when host is missing")
 	}
 }
 

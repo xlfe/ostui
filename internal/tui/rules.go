@@ -41,9 +41,9 @@ const (
 )
 
 var (
-	actionOptions = []string{"allow", "deny", "reject"}
-	durationOpts  = []string{"once", "30s", "5m", "15m", "30m", "1h", "12h", "until restart", "always"}
-	condTypeOpts  = []string{"simple", "regexp", "network"}
+	actionOptions   = []string{"allow", "deny", "reject"}
+	durationOpts    = []string{"once", "30s", "5m", "15m", "30m", "1h", "12h", "until restart", "always"}
+	condTypeOpts    = []string{"simple", "regexp", "network"}
 	condOperandOpts = []string{
 		"process.path", "process.command", "process.id",
 		"process.parent.path", "process.hash.md5", "process.hash.sha1",
@@ -166,7 +166,7 @@ func (m *rulesModel) startAddFromConnection(g *connGroup) {
 		fieldEnabled: "true", fieldPrecedence: "false", fieldNolog: "false",
 		fieldDescription: fmt.Sprintf("Created from connection: %s -> %s:%d", g.Process, g.Dest, g.Port),
 	}
-	m.selectIdx[fieldAction] = 0  // allow
+	m.selectIdx[fieldAction] = 0   // allow
 	m.selectIdx[fieldDuration] = 8 // always
 	m.textInput = m.editorValues[m.editorField]
 	m.initConditions([]editorCondition{{
@@ -657,12 +657,18 @@ func (m *rulesModel) exportNix() {
 	// Only export user-created rules, not system/daemon rules.
 	var userRules []db.RuleRow
 	for _, r := range m.rules {
-		if r.Source == "user" {
+		if r.Source == "user" && r.Duration == "always" {
 			userRules = append(userRules, r)
 		}
 	}
 	if len(userRules) == 0 {
-		m.statusMsg = "No user rules to export"
+		m.statusMsg = "No permanent user rules to export"
+		m.statusTime = time.Now()
+		return
+	}
+	exportRules := dedupeNixRules(userRules)
+	if len(exportRules) == 0 {
+		m.statusMsg = "No permanent user rules to export"
 		m.statusTime = time.Now()
 		return
 	}
@@ -675,7 +681,7 @@ func (m *rulesModel) exportNix() {
 		return
 	}
 
-	nix := ExportRulesToNix(userRules)
+	nix := ExportRulesToNix(exportRules)
 	if err := os.WriteFile(path, []byte(nix), 0644); err != nil {
 		log.Printf("ERROR exportNix: %v", err)
 		m.statusMsg = fmt.Sprintf("Export failed: %v", err)
@@ -683,7 +689,12 @@ func (m *rulesModel) exportNix() {
 		return
 	}
 
-	m.statusMsg = fmt.Sprintf("Exported %d user rules to %s", len(userRules), path)
+	skipped := len(userRules) - len(exportRules)
+	if skipped > 0 {
+		m.statusMsg = fmt.Sprintf("Exported %d permanent user rules to %s (%d duplicates skipped)", len(exportRules), path, skipped)
+	} else {
+		m.statusMsg = fmt.Sprintf("Exported %d permanent user rules to %s", len(exportRules), path)
+	}
 	m.statusTime = time.Now()
 }
 

@@ -119,11 +119,8 @@ func TestRespondDenyAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRules failed: %v", err)
 	}
-	if len(rules) != 1 {
-		t.Fatalf("expected 1 rule, got %d", len(rules))
-	}
-	if rules[0].Action != "deny" {
-		t.Fatalf("expected DB rule action 'deny', got %q", rules[0].Action)
+	if len(rules) != 0 {
+		t.Fatalf("runtime-duration prompt rule should not persist, got %d rules", len(rules))
 	}
 }
 
@@ -155,8 +152,8 @@ func TestRespondRejectAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRules failed: %v", err)
 	}
-	if rules[0].Action != "reject" {
-		t.Fatalf("expected DB rule action 'reject', got %q", rules[0].Action)
+	if len(rules) != 0 {
+		t.Fatalf("runtime-duration prompt rule should not persist, got %d rules", len(rules))
 	}
 }
 
@@ -239,8 +236,15 @@ func TestRespondWithDifferentDurations(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetRules failed: %v", err)
 			}
-			if rules[0].Duration != dur {
-				t.Fatalf("expected duration %q, got %q", dur, rules[0].Duration)
+			if dur == "always" {
+				if len(rules) != 1 {
+					t.Fatalf("expected permanent rule to persist, got %d rules", len(rules))
+				}
+				if rules[0].Duration != dur {
+					t.Fatalf("expected duration %q, got %q", dur, rules[0].Duration)
+				}
+			} else if len(rules) != 0 {
+				t.Fatalf("runtime duration %q should not persist, got %d rules", dur, len(rules))
 			}
 		})
 	}

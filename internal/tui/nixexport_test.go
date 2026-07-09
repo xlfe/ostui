@@ -73,7 +73,7 @@ func TestExportRulesToNixMultipleRules(t *testing.T) {
 			OpData: "/bin/a", Precedence: "false", Nolog: "false",
 		},
 		{
-			Name: "rule-b", Enabled: "false", Action: "deny", Duration: "once",
+			Name: "rule-b", Enabled: "false", Action: "deny", Duration: "always",
 			OpType: "regexp", OpSensitive: "true", OpOperand: "dest.host",
 			OpData: ".*\\.evil\\.com", Precedence: "false", Nolog: "false",
 		},
@@ -278,7 +278,7 @@ func TestExportRulesToNixListOperatorThreeConditions(t *testing.T) {
 		{
 			Name: "allow-curl-https-google", Enabled: "true", Action: "allow", Duration: "always",
 			OpType: "list", OpSensitive: "false", OpOperand: "list",
-			OpData: `[{"type":"simple","operand":"process.path","data":"/usr/bin/curl"},{"type":"simple","operand":"dest.host","data":"www.google.com"},{"type":"simple","operand":"dest.port","data":"443"}]`,
+			OpData:     `[{"type":"simple","operand":"process.path","data":"/usr/bin/curl"},{"type":"simple","operand":"dest.host","data":"www.google.com"},{"type":"simple","operand":"dest.port","data":"443"}]`,
 			Precedence: "false", Nolog: "false",
 		},
 	}
@@ -424,7 +424,7 @@ func TestExportNixDeduplicatesCleanedNames(t *testing.T) {
 		{
 			Name: "allow-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ssh-22", Enabled: "true", Action: "allow", Duration: "always",
 			OpType: "simple", OpSensitive: "false", OpOperand: "process.path",
-			OpData: "/usr/bin/ssh", Precedence: "false", Nolog: "false",
+			OpData: "/usr/bin/ssh-alt", Precedence: "false", Nolog: "false",
 		},
 	}
 
@@ -436,6 +436,54 @@ func TestExportNixDeduplicatesCleanedNames(t *testing.T) {
 	}
 	if !strings.Contains(out, "allow-ssh-22-2 = {") {
 		t.Fatalf("second rule should have deduplicated name:\n%s", out)
+	}
+}
+
+func TestExportNixDeduplicatesIdenticalRuleBodies(t *testing.T) {
+	rules := []db.RuleRow{
+		{
+			Name: "allow-curl-a", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "example.com", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "allow-curl-b", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "example.com", Precedence: "false", Nolog: "false",
+		},
+	}
+
+	out := ExportRulesToNix(rules)
+
+	if strings.Count(out, `data = "example.com";`) != 1 {
+		t.Fatalf("expected one exported rule body after dedupe:\n%s", out)
+	}
+	if strings.Contains(out, "allow-curl-b") {
+		t.Fatalf("duplicate rule should not be exported:\n%s", out)
+	}
+}
+
+func TestExportNixSkipsRuntimeDurations(t *testing.T) {
+	rules := []db.RuleRow{
+		{
+			Name: "allow-curl-temp", Enabled: "true", Action: "allow", Duration: "until restart",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "example.com", Precedence: "false", Nolog: "false",
+		},
+		{
+			Name: "allow-curl-permanent", Enabled: "true", Action: "allow", Duration: "always",
+			OpType: "simple", OpSensitive: "false", OpOperand: "dest.host",
+			OpData: "permanent.example", Precedence: "false", Nolog: "false",
+		},
+	}
+
+	out := ExportRulesToNix(rules)
+
+	if strings.Contains(out, "allow-curl-temp") || strings.Contains(out, "until restart") {
+		t.Fatalf("runtime-duration rule should not be exported:\n%s", out)
+	}
+	if !strings.Contains(out, "allow-curl-permanent") {
+		t.Fatalf("permanent rule should be exported:\n%s", out)
 	}
 }
 
