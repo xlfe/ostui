@@ -325,26 +325,28 @@ func (m *promptModel) respond(action string) tea.Cmd {
 		log.Fatalf("FATAL: prompt ResponseCh blocked for 5s, rule %s lost — daemon will not receive user decision", rule.Name)
 	}
 
-	// Persist only permanent prompt rules. Runtime durations such as
-	// "until restart" belong to the daemon and should not survive restarts
-	// through ostui's local cache.
+	// Cache prompt rules so the Rules page reflects what is active now.
+	// Runtime durations are marked separately so startup cleanup and Nix
+	// export do not treat them as durable user rules.
 	nodeAddr := m.request.NodeAddr
 	if nodeAddr == "" {
 		nodeAddr = "unix:local"
 	}
 	created := time.Now().Format(time.RFC3339)
-	if m.database != nil && rule.Duration == "always" {
+	if m.database != nil {
+		source := "runtime"
+		if rule.Duration == "always" {
+			source = "user"
+		}
 		if err := m.database.InsertRule(
 			nodeAddr, rule.Name, "true", "false",
 			rule.Action, rule.Duration, dbOpType, "false",
-			dbOpOperand, dbOpData, "", "false", created, "user",
+			dbOpOperand, dbOpData, "", "false", created, source,
 		); err != nil {
 			log.Printf("ERROR prompt InsertRule(%s): %v", rule.Name, err)
 		} else {
-			log.Printf("Prompt rule persisted: %s (action=%s duration=%s node=%s)", rule.Name, rule.Action, rule.Duration, nodeAddr)
+			log.Printf("Prompt rule cached: %s (action=%s duration=%s source=%s node=%s)", rule.Name, rule.Action, rule.Duration, source, nodeAddr)
 		}
-	} else if m.database != nil {
-		log.Printf("Prompt rule not persisted because duration is runtime-only: %s (action=%s duration=%s node=%s)", rule.Name, rule.Action, rule.Duration, nodeAddr)
 	}
 
 	m.active = false

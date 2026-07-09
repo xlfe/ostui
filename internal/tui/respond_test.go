@@ -62,6 +62,9 @@ func TestRespondPersistsRuleToDB(t *testing.T) {
 	if rules[0].Enabled != "true" {
 		t.Fatalf("expected DB rule enabled 'true', got %q", rules[0].Enabled)
 	}
+	if rules[0].Source != "user" {
+		t.Fatalf("expected permanent prompt rule source 'user', got %q", rules[0].Source)
+	}
 	// Default selection is now process.path + dest.host (compound rule).
 	if rules[0].OpType != "list" {
 		t.Fatalf("expected DB rule optype 'list', got %q", rules[0].OpType)
@@ -119,8 +122,14 @@ func TestRespondDenyAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRules failed: %v", err)
 	}
-	if len(rules) != 0 {
-		t.Fatalf("runtime-duration prompt rule should not persist, got %d rules", len(rules))
+	if len(rules) != 1 {
+		t.Fatalf("expected runtime prompt rule to be cached, got %d rules", len(rules))
+	}
+	if rules[0].Duration != "once" {
+		t.Fatalf("expected cached duration 'once', got %q", rules[0].Duration)
+	}
+	if rules[0].Source != "runtime" {
+		t.Fatalf("expected cached runtime rule source 'runtime', got %q", rules[0].Source)
 	}
 }
 
@@ -152,8 +161,14 @@ func TestRespondRejectAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRules failed: %v", err)
 	}
-	if len(rules) != 0 {
-		t.Fatalf("runtime-duration prompt rule should not persist, got %d rules", len(rules))
+	if len(rules) != 1 {
+		t.Fatalf("expected runtime prompt rule to be cached, got %d rules", len(rules))
+	}
+	if rules[0].Action != "reject" {
+		t.Fatalf("expected DB rule action 'reject', got %q", rules[0].Action)
+	}
+	if rules[0].Source != "runtime" {
+		t.Fatalf("expected cached runtime rule source 'runtime', got %q", rules[0].Source)
 	}
 }
 
@@ -236,15 +251,18 @@ func TestRespondWithDifferentDurations(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetRules failed: %v", err)
 			}
+			if len(rules) != 1 {
+				t.Fatalf("expected prompt rule to be cached, got %d rules", len(rules))
+			}
+			if rules[0].Duration != dur {
+				t.Fatalf("expected duration %q, got %q", dur, rules[0].Duration)
+			}
+			wantSource := "runtime"
 			if dur == "always" {
-				if len(rules) != 1 {
-					t.Fatalf("expected permanent rule to persist, got %d rules", len(rules))
-				}
-				if rules[0].Duration != dur {
-					t.Fatalf("expected duration %q, got %q", dur, rules[0].Duration)
-				}
-			} else if len(rules) != 0 {
-				t.Fatalf("runtime duration %q should not persist, got %d rules", dur, len(rules))
+				wantSource = "user"
+			}
+			if rules[0].Source != wantSource {
+				t.Fatalf("expected source %q for duration %q, got %q", wantSource, dur, rules[0].Source)
 			}
 		})
 	}
