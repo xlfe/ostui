@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/safedoor/ostui/internal/bus"
 	"github.com/safedoor/ostui/internal/db"
 )
@@ -32,6 +34,33 @@ func drainNotifs(eb *bus.EventBus) {
 	}()
 }
 
+func keyPress(text string) tea.KeyPressMsg {
+	runes := []rune(text)
+	return tea.KeyPressMsg(tea.Key{Text: text, Code: runes[0]})
+}
+
+func specialKey(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg(tea.Key{Code: code})
+}
+
+func ctrlKey(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg(tea.Key{Code: code, Mod: tea.ModCtrl})
+}
+
+func typeRuleFilter(m *rulesModel, text string) {
+	for _, r := range text {
+		m.Update(keyPress(string(r)))
+	}
+}
+
+func insertFilterRule(t *testing.T, d *db.DB, name, action, duration, operand, data, source string) {
+	t.Helper()
+	if err := d.InsertRule("unix:local", name, "true", "false",
+		action, duration, "simple", "false", operand, data, "", "false", "", source); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRulesModelLoadEmpty(t *testing.T) {
 	d := openTestDB(t)
 	eb := testEventBus()
@@ -39,6 +68,125 @@ func TestRulesModelLoadEmpty(t *testing.T) {
 	m.loadRules()
 	if len(m.rules) != 0 {
 		t.Fatalf("expected 0 rules, got %d", len(m.rules))
+	}
+}
+
+func TestRulesModelFilterMatchesRuleFields(t *testing.T) {
+	d := openTestDB(t)
+	eb := testEventBus()
+	m := newRulesModel(d, eb)
+
+	insertFilterRule(t, d, "api-rule", "allow", "always", "dest.host", "oauth2.googleapis.com", "user")
+	insertFilterRule(t, d, "curl-rule", "allow", "always", "process.path", "/usr/bin/curl", "user")
+	insertFilterRule(t, d, "python-rule", "deny", "until restart", "process.path", "/usr/bin/python", "runtime")
+
+	m.loadRules()
+	if len(m.allRules) != 3 {
+		t.Fatalf("expected 3 total rules, got %d", len(m.allRules))
+	}
+	if len(m.rules) != 3 {
+		t.Fatalf("expected 3 visible rules, got %d", len(m.rules))
+	}
+
+	m.cursor = 99
+	m.scrollOffset = 99
+	m.filterText = "oauth2"
+	m.applyRuleFilter()
+	if len(m.rules) != 1 || m.rules[0].Name != "api-rule" {
+		t.Fatalf("expected api-rule match, got %+v", m.rules)
+	}
+	if m.cursor != 0 || m.scrollOffset != 0 {
+		t.Fatalf("expected cursor/scroll clamped to 0, got cursor=%d scroll=%d", m.cursor, m.scrollOffset)
+	}
+
+	m.filterText = "runtime"
+	m.applyRuleFilter()
+	if len(m.rules) != 1 || m.rules[0].Name != "python-rule" {
+		t.Fatalf("expected runtime source match, got %+v", m.rules)
+	}
+
+	m.filterText = "until restart"
+	m.applyRuleFilter()
+	if len(m.rules) != 1 || m.rules[0].Name != "python-rule" {
+		t.Fatalf("expected duration match, got %+v", m.rules)
+	}
+
+	m.filterText = ""
+	m.applyRuleFilter()
+	if len(m.rules) != 3 {
+		t.Fatalf("expected all rules after clearing filter, got %d", len(m.rules))
+	}
+}
+
+func TestRulesModelFilterInputPersistsUntilCleared(t *testing.T) {
+	d := openTestDB(t)
+	eb := testEventBus()
+	m := newRulesModel(d, eb)
+
+	insertFilterRule(t, d, "api-rule", "allow", "always", "dest.host", "oauth2.googleapis.com", "user")
+	insertFilterRule(t, d, "curl-rule", "allow", "always", "process.path", "/usr/bin/curl", "user")
+	insertFilterRule(t, d, "python-rule", "deny", "until restart", "process.path", "/usr/bin/python", "runtime")
+
+	m.loadRules()
+	m.Update(keyPress("/"))
+	if !m.filtering {
+		t.Fatal("expected slash to focus rules filter")
+	}
+
+	typeRuleFilter(m, "allow")
+	if m.filterText != "allow" {
+		t.Fatalf("expected filter text 'allow', got %q", m.filterText)
+	}
+	if len(m.rules) != 2 {
+		t.Fatalf("expected 2 allow rules, got %d", len(m.rules))
+	}
+
+	m.Update(specialKey(tea.KeyEnter))
+	if m.filtering {
+		t.Fatal("expected enter to leave filter input")
+	}
+	if m.filterText != "allow" || len(m.rules) != 2 {
+		t.Fatalf("expected filter to remain applied, text=%q rules=%d", m.filterText, len(m.rules))
+	}
+
+	m.Update(specialKey(tea.KeyDown))
+	if m.cursor != 1 {
+		t.Fatalf("expected navigation through filtered rows, got cursor %d", m.cursor)
+	}
+
+	m.Update(specialKey(tea.KeyEsc))
+	if m.filterText != "" || len(m.rules) != 3 {
+		t.Fatalf("expected esc outside filter to clear filter, text=%q rules=%d", m.filterText, len(m.rules))
+	}
+
+	m.Update(keyPress("/"))
+	typeRuleFilter(m, "deny")
+	if len(m.rules) != 1 {
+		t.Fatalf("expected deny filter to match 1 rule, got %d", len(m.rules))
+	}
+	m.Update(ctrlKey('u'))
+	if m.filtering || m.filterText != "" || len(m.rules) != 3 {
+		t.Fatalf("expected ctrl+u to clear and close filter, filtering=%v text=%q rules=%d", m.filtering, m.filterText, len(m.rules))
+	}
+}
+
+func TestAppRoutesKeysToActiveRulesFilter(t *testing.T) {
+	app := &App{
+		activeTab: tabRules,
+		rules:     &rulesModel{filtering: true},
+		prompt:    &promptModel{},
+	}
+
+	model, cmd := app.Update(keyPress("q"))
+	if cmd != nil {
+		t.Fatal("expected active filter input to suppress global quit")
+	}
+	updated := model.(*App)
+	if updated.rules.filterText != "q" {
+		t.Fatalf("expected q to be typed into filter, got %q", updated.rules.filterText)
+	}
+	if updated.activeTab != tabRules {
+		t.Fatalf("expected active tab to remain rules, got %d", updated.activeTab)
 	}
 }
 

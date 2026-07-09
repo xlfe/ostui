@@ -84,6 +84,7 @@ const (
 
 type rulesModel struct {
 	width, height int
+	allRules      []db.RuleRow
 	rules         []db.RuleRow
 	cursor        int
 	scrollOffset  int
@@ -100,6 +101,8 @@ type rulesModel struct {
 	editOrigNode string
 	statusMsg    string
 	statusTime   time.Time
+	filtering    bool
+	filterText   string
 
 	// Conditions editor state.
 	conditions    []editorCondition
@@ -118,13 +121,55 @@ func (m *rulesModel) loadRules() {
 		log.Printf("ERROR loadRules: %v", err)
 		return
 	}
-	m.rules = rules
+	m.allRules = rules
+	m.applyRuleFilter()
+}
+
+func (m *rulesModel) applyRuleFilter() {
+	if m.filterText == "" {
+		m.rules = append([]db.RuleRow(nil), m.allRules...)
+	} else {
+		needle := strings.ToLower(m.filterText)
+		filtered := make([]db.RuleRow, 0, len(m.allRules))
+		for _, r := range m.allRules {
+			if ruleMatchesFilter(r, needle) {
+				filtered = append(filtered, r)
+			}
+		}
+		m.rules = filtered
+	}
 	if m.cursor >= len(m.rules) {
 		m.cursor = len(m.rules) - 1
 	}
 	if m.cursor < 0 {
 		m.cursor = 0
 	}
+	if len(m.rules) == 0 {
+		m.scrollOffset = 0
+		return
+	}
+	if m.scrollOffset >= len(m.rules) {
+		m.scrollOffset = len(m.rules) - 1
+	}
+	if m.cursor < m.scrollOffset {
+		m.scrollOffset = m.cursor
+	}
+}
+
+func ruleMatchesFilter(r db.RuleRow, needle string) bool {
+	haystack := strings.ToLower(strings.Join([]string{
+		r.Name,
+		r.Action,
+		r.Duration,
+		r.Enabled,
+		r.OpType,
+		r.OpOperand,
+		r.OpData,
+		r.Description,
+		r.Node,
+		r.Source,
+	}, " "))
+	return strings.Contains(haystack, needle)
 }
 
 func (m *rulesModel) initConditions(conds []editorCondition) {
@@ -320,6 +365,9 @@ func (m *rulesModel) Update(msg tea.Msg) tea.Cmd {
 		if m.editing != modeNone {
 			return m.updateEditor(msg)
 		}
+		if m.filtering {
+			return m.updateFilter(msg)
+		}
 		switch {
 		case key.Matches(msg, keys.Up):
 			if m.cursor > 0 {
@@ -328,6 +376,13 @@ func (m *rulesModel) Update(msg tea.Msg) tea.Cmd {
 		case key.Matches(msg, keys.Down):
 			if m.cursor < len(m.rules)-1 {
 				m.cursor++
+			}
+		case key.Matches(msg, keys.Filter):
+			m.filtering = true
+		case key.Matches(msg, keys.Esc):
+			if m.filterText != "" {
+				m.filterText = ""
+				m.applyRuleFilter()
 			}
 		case key.Matches(msg, keys.Add):
 			m.startAdd()
@@ -341,6 +396,28 @@ func (m *rulesModel) Update(msg tea.Msg) tea.Cmd {
 			}
 		case key.Matches(msg, keys.Export):
 			m.exportNix()
+		}
+	}
+	return nil
+}
+
+func (m *rulesModel) updateFilter(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "enter", "esc":
+		m.filtering = false
+	case "ctrl+u":
+		m.filterText = ""
+		m.filtering = false
+		m.applyRuleFilter()
+	case "backspace":
+		if len(m.filterText) > 0 {
+			m.filterText = m.filterText[:len(m.filterText)-1]
+			m.applyRuleFilter()
+		}
+	default:
+		if len(msg.String()) == 1 {
+			m.filterText += msg.String()
+			m.applyRuleFilter()
 		}
 	}
 	return nil
@@ -656,7 +733,7 @@ func (m *rulesModel) exportNix() {
 
 	// Only export user-created rules, not system/daemon rules.
 	var userRules []db.RuleRow
-	for _, r := range m.rules {
+	for _, r := range m.allRules {
 		if r.Source == "user" && r.Duration == "always" {
 			userRules = append(userRules, r)
 		}
@@ -709,7 +786,11 @@ func (m *rulesModel) View() string {
 	if detailHeight < 5 {
 		detailHeight = 5
 	}
+	filterVisible := m.filtering || m.filterText != ""
 	tableRows := listHeight - 3
+	if filterVisible {
+		tableRows--
+	}
 	if tableRows < 1 {
 		tableRows = 1
 	}
@@ -772,9 +853,28 @@ func (m *rulesModel) View() string {
 	for len(rows) < tableRows {
 		rows = append(rows, "")
 	}
-	listContent := header + "\n" + strings.Join(rows, "\n")
+	var filterLine string
+	if filterVisible {
+		prompt := "/"
+		cursor := ""
+		if m.filtering {
+			cursor = "█"
+		}
+		filterValue := m.filterText
+		if filterValue == "" && !m.filtering {
+			filterValue = " "
+		}
+		filterLine = lipgloss.NewStyle().Foreground(colorDim).Render(" Filter: ") +
+			lipgloss.NewStyle().Foreground(colorWhite).Render(prompt+filterValue+cursor) + "\n"
+	}
+
+	listContent := filterLine + header + "\n" + strings.Join(rows, "\n")
+	title := fmt.Sprintf("Rules (%d)", len(m.allRules))
+	if m.filterText != "" {
+		title = fmt.Sprintf("Rules (%d/%d)", len(m.rules), len(m.allRules))
+	}
 	listPanel := panelStyle.Width(m.width).Render(
-		panelTitleStyle.Render(fmt.Sprintf("Rules (%d)", len(m.rules))) + "\n" + listContent)
+		panelTitleStyle.Render(title) + "\n" + listContent)
 
 	var detailPanel string
 	if m.editing != modeNone {
@@ -784,10 +884,15 @@ func (m *rulesModel) View() string {
 	}
 
 	footer := lipgloss.NewStyle().Foreground(colorDim).Render(
-		"  [a]dd  [e]dit  [t]oggle  [d]elete  [x] export nix  [↑↓] navigate")
+		"  [/] filter  [a]dd  [e]dit  [t]oggle  [d]elete  [x] export nix  [↑↓] navigate")
 	if m.confirmDel && m.cursor < len(m.rules) {
 		footer = lipgloss.NewStyle().Foreground(colorRed).Bold(true).Render(
 			fmt.Sprintf("  Delete '%s'? [y] confirm / any key cancel", m.rules[m.cursor].Name))
+	} else if m.filtering {
+		footer = lipgloss.NewStyle().Foreground(colorDim).Render(
+			"  [enter/esc] keep filter  [ctrl+u] clear filter")
+	} else if m.filterText != "" {
+		footer += lipgloss.NewStyle().Foreground(colorDim).Render("  [esc] clear filter")
 	}
 	if m.statusMsg != "" && time.Since(m.statusTime) < 5*time.Second {
 		footer += "\n" + lipgloss.NewStyle().Foreground(colorAccent).Render("  "+m.statusMsg)

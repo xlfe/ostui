@@ -258,9 +258,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// When a sub-view is in editing mode, forward keys to it directly
-		// (skip global shortcuts).
-		if a.activeTab == tabRules && a.rules.editing != modeNone {
+		// When a sub-view is capturing text input, forward keys to it directly
+		// so typed characters do not trigger global shortcuts.
+		if a.activeTab == tabRules && (a.rules.editing != modeNone || a.rules.filtering) {
 			cmd := a.rules.Update(msg)
 			return a, cmd
 		}
