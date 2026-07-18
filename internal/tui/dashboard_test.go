@@ -68,6 +68,55 @@ func TestDashboardUpdateStatsTrimsToMaxHorizon(t *testing.T) {
 	}
 }
 
+func TestDashboardCachesTopNUntilStatsChange(t *testing.T) {
+	m := newDashboardModel(60)
+	stats := &pb.Statistics{ByExecutable: map[string]uint64{"/usr/bin/one": 1}}
+	m.updateStats(stats)
+
+	first := m.topNEntries(topNProcesses)
+	stats.ByExecutable["/usr/bin/two"] = 2
+	second := m.topNEntries(topNProcesses)
+	if len(second) != 1 || second[0].Name != "one" {
+		t.Fatalf("expected cached Top-N result, got %+v", second)
+	}
+	if &first[0] != &second[0] {
+		t.Fatal("expected repeated Top-N reads to reuse the cached slice")
+	}
+
+	m.updateStats(stats)
+	refreshed := m.topNEntries(topNProcesses)
+	if len(refreshed) != 2 || refreshed[0].Name != "two" {
+		t.Fatalf("expected stats update to invalidate Top-N cache, got %+v", refreshed)
+	}
+}
+
+func TestDashboardCachesGroupsUntilDataOrExpiry(t *testing.T) {
+	m := newDashboardModel(60)
+	now := time.Now()
+	m.updateStats(&pb.Statistics{Events: []*pb.Event{
+		dashboardTestEvent(now.Add(-10*time.Second), "/usr/bin/one"),
+	}})
+
+	first := m.groupedConnections(now)
+	second := m.groupedConnections(now.Add(time.Second))
+	if len(first) != 1 || len(second) != 1 || &first[0] != &second[0] {
+		t.Fatalf("expected groups to be reused before expiry, got first=%+v second=%+v", first, second)
+	}
+
+	m.updateStats(&pb.Statistics{Events: []*pb.Event{
+		dashboardTestEvent(now.Add(-5*time.Second), "/usr/bin/two"),
+	}})
+	refreshed := m.groupedConnections(now.Add(2 * time.Second))
+	if len(refreshed) != 2 {
+		t.Fatalf("expected new data to invalidate groups, got %+v", refreshed)
+	}
+
+	expired := m.groupedConnections(now.Add(61 * time.Second))
+	if len(expired) != 0 {
+		t.Fatalf("expected expiry boundary to invalidate groups, got %+v", expired)
+	}
+}
+
 func dashboardTestEvent(t time.Time, process string) *pb.Event {
 	return &pb.Event{
 		Time:     t.Format(time.RFC3339),

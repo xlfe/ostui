@@ -63,16 +63,26 @@ type dashboardModel struct {
 	tickCount    int         // increments each second for marquee scrolling
 	selectedConn int         // cursor in grouped connections table
 	cachedGroups []connGroup // cached for selection
+	groupsDirty  bool
+	nextExpiry   time.Time
+
+	topNCache [topNCount][]components.TopNEntry
+	topNDirty [topNCount]bool
 }
 
 func newDashboardModel(groupWindow int) *dashboardModel {
 	if groupWindow <= 0 {
 		groupWindow = 60
 	}
-	return &dashboardModel{
+	m := &dashboardModel{
 		seenNanos:   make(map[int64]struct{}),
 		groupWindow: groupWindow,
+		groupsDirty: true,
 	}
+	for i := range m.topNDirty {
+		m.topNDirty[i] = true
+	}
+	return m
 }
 
 // loadFromDB seeds recent events for the largest dashboard horizon.
@@ -128,6 +138,7 @@ func (m *dashboardModel) loadFromDB(database *db.DB) {
 		m.recentEvents = append(m.recentEvents, ev)
 		m.seenNanos[ev.Unixnano] = struct{}{}
 	}
+	m.invalidateGroups()
 }
 
 func parseUint32(s string) uint32 {
@@ -152,10 +163,12 @@ func (m *dashboardModel) cycleGroupWindow() {
 	for i, w := range groupWindows {
 		if m.groupWindow == w {
 			m.groupWindow = groupWindows[(i+1)%len(groupWindows)]
+			m.invalidateGroups()
 			return
 		}
 	}
 	m.groupWindow = groupWindows[0]
+	m.invalidateGroups()
 }
 
 func (m *dashboardModel) groupWindowLabel() string {
@@ -173,6 +186,10 @@ func (m *dashboardModel) groupWindowLabel() string {
 
 func (m *dashboardModel) updateStats(stats *pb.Statistics) {
 	m.stats = stats
+	for i := range m.topNDirty {
+		m.topNDirty[i] = true
+	}
+	eventsChanged := false
 	for _, ev := range stats.Events {
 		if ev == nil {
 			continue
@@ -182,24 +199,34 @@ func (m *dashboardModel) updateStats(stats *pb.Statistics) {
 		}
 		m.seenNanos[ev.Unixnano] = struct{}{}
 		m.recentEvents = append(m.recentEvents, ev)
+		eventsChanged = true
 	}
-	m.trimRecentEvents(time.Now())
+	if m.trimRecentEvents(time.Now()) {
+		eventsChanged = true
+	}
+	if eventsChanged {
+		m.invalidateGroups()
+	}
 }
 
-func (m *dashboardModel) trimRecentEvents(now time.Time) {
+func (m *dashboardModel) trimRecentEvents(now time.Time) bool {
 	cutoff := now.Add(-time.Duration(m.maxGroupWindow()) * time.Second)
 	kept := m.recentEvents[:0]
+	removed := false
 	for _, ev := range m.recentEvents {
 		if ev == nil {
+			removed = true
 			continue
 		}
 		if ev.Unixnano > 0 && time.Unix(0, ev.Unixnano).Before(cutoff) {
 			delete(m.seenNanos, ev.Unixnano)
+			removed = true
 			continue
 		}
 		kept = append(kept, ev)
 	}
 	m.recentEvents = kept
+	return removed
 }
 
 func (m *dashboardModel) View() string {
@@ -245,23 +272,7 @@ func (m *dashboardModel) renderCombinedStats(width, height int) string {
 }
 
 func (m *dashboardModel) renderTopNPanel(width, height int) string {
-	var data map[string]uint64
-	switch m.topNPage {
-	case topNProcesses:
-		data = m.stats.ByExecutable
-	case topNDestinations:
-		data = m.stats.ByHost
-	case topNPorts:
-		data = m.stats.ByPort
-	}
-
-	entries := sortedTopN(data, len(data))
-	// Format port entries with service names.
-	if m.topNPage == topNPorts {
-		for i := range entries {
-			entries[i].Name = formatPortStr(entries[i].Name)
-		}
-	}
+	entries := m.topNEntries(m.topNPage)
 	title := topNLabels[m.topNPage]
 
 	var dots []string
@@ -374,8 +385,7 @@ func (m *dashboardModel) renderGroupedConnections(width, height int) string {
 		procW, "PROCESS", destW, "DESTINATION", portW, "PORT", "PROTO", "ACTION", "COUNT", "AGO")
 	header := tableHeaderStyle.Render(hdr)
 
-	groups := m.groupEvents()
-	m.cachedGroups = groups
+	groups := m.groupedConnections(time.Now())
 
 	// Clamp cursor.
 	if m.selectedConn >= len(groups) {
@@ -496,12 +506,29 @@ func marquee(text string, maxW, tick int) string {
 }
 
 func (m *dashboardModel) groupEvents() []connGroup {
+	groups, _ := m.groupEventsAt(time.Now())
+	return groups
+}
+
+func (m *dashboardModel) groupedConnections(now time.Time) []connGroup {
+	if m.groupsDirty || (!m.nextExpiry.IsZero() && !now.Before(m.nextExpiry)) {
+		m.cachedGroups, m.nextExpiry = m.groupEventsAt(now)
+		m.groupsDirty = false
+	}
+	return m.cachedGroups
+}
+
+func (m *dashboardModel) invalidateGroups() {
+	m.groupsDirty = true
+	m.nextExpiry = time.Time{}
+}
+
+func (m *dashboardModel) groupEventsAt(now time.Time) ([]connGroup, time.Time) {
 	if len(m.recentEvents) == 0 {
-		return nil
+		return nil, time.Time{}
 	}
 
-	now := time.Now()
-	cutoff := now.Add(-time.Duration(m.groupWindow) * time.Second)
+	window := time.Duration(m.groupWindow) * time.Second
 
 	type groupKey struct {
 		proc, dest, action string
@@ -511,6 +538,7 @@ func (m *dashboardModel) groupEvents() []connGroup {
 
 	groups := make(map[groupKey]*connGroup)
 	var order []groupKey
+	var nextExpiry time.Time
 
 	for i := len(m.recentEvents) - 1; i >= 0; i-- {
 		ev := m.recentEvents[i]
@@ -519,8 +547,12 @@ func (m *dashboardModel) groupEvents() []connGroup {
 		}
 		if ev.Unixnano > 0 {
 			evTime := time.Unix(0, ev.Unixnano)
-			if evTime.Before(cutoff) {
+			expires := evTime.Add(window)
+			if !expires.After(now) {
 				continue
+			}
+			if nextExpiry.IsZero() || expires.Before(nextExpiry) {
+				nextExpiry = expires
 			}
 		}
 
@@ -559,7 +591,34 @@ func (m *dashboardModel) groupEvents() []connGroup {
 		return result[i].LastNano > result[j].LastNano
 	})
 
-	return result
+	return result, nextExpiry
+}
+
+func (m *dashboardModel) topNEntries(page int) []components.TopNEntry {
+	if page < 0 || page >= topNCount || m.stats == nil {
+		return nil
+	}
+	if !m.topNDirty[page] {
+		return m.topNCache[page]
+	}
+
+	var data map[string]uint64
+	switch page {
+	case topNProcesses:
+		data = m.stats.ByExecutable
+	case topNDestinations:
+		data = m.stats.ByHost
+	case topNPorts:
+		data = m.stats.ByPort
+	}
+	m.topNCache[page] = sortedTopN(data, len(data))
+	if page == topNPorts {
+		for i := range m.topNCache[page] {
+			m.topNCache[page][i].Name = formatPortStr(m.topNCache[page][i].Name)
+		}
+	}
+	m.topNDirty[page] = false
+	return m.topNCache[page]
 }
 
 func sortedTopN(data map[string]uint64, n int) []components.TopNEntry {
