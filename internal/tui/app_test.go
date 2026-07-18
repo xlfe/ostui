@@ -116,3 +116,9 @@ func TestAppIgnoresTicksFromInvalidatedFocusGeneration(t *testing.T) {
 		t.Fatalf("expected stale tick ignored, got count %d", app.dashboard.tickCount)
 	}
 }
+
+func TestRendererFPSBoundsLatencyAndWakeups(t *testing.T) {
+	if rendererFPS != 30 {
+		t.Fatalf("expected renderer FPS capped at 30, got %d", rendererFPS)
+	}
+}

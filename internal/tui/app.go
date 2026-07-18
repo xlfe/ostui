@@ -29,6 +29,8 @@ const (
 
 var tabNames = [tabCount]string{"Dashboard", "Rules", "Nodes", "Firewall", "Alerts"}
 
+const rendererFPS = 30
+
 // Tea messages from the event bus bridge.
 type (
 	statsMsg          bus.StatsUpdate
@@ -106,7 +108,7 @@ func New(cfg *config.Config, eventBus *bus.EventBus, database *db.DB) *App {
 
 // Run starts the bubbletea program (blocks on main goroutine).
 func (a *App) Run() error {
-	a.program = tea.NewProgram(a)
+	a.program = tea.NewProgram(a, tea.WithFPS(rendererFPS))
 
 	// Bridge goroutine: forward bus events to tea program.
 	go a.bridgeEvents()
