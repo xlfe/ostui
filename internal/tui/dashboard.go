@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"container/heap"
 	"fmt"
 	"log"
 	"regexp"
@@ -54,8 +55,8 @@ type dashboardModel struct {
 	width, height int
 	stats         *pb.Statistics
 
-	recentEvents []*pb.Event
-	seenNanos    map[int64]struct{}
+	eventBuckets []connectionBucket
+	lastEventIDs map[eventIdentity]struct{}
 	scrollOffset int
 	topNPage     int
 	topNScroll   int
@@ -67,77 +68,44 @@ type dashboardModel struct {
 	nextExpiry   time.Time
 
 	topNCache [topNCount][]components.TopNEntry
-	topNDirty [topNCount]bool
+	topNTotal [topNCount]int
 }
 
 func newDashboardModel(groupWindow int) *dashboardModel {
 	if groupWindow <= 0 {
 		groupWindow = 60
 	}
-	m := &dashboardModel{
-		seenNanos:   make(map[int64]struct{}),
-		groupWindow: groupWindow,
-		groupsDirty: true,
+	if groupWindow > maxDashboardHorizonSeconds {
+		groupWindow = maxDashboardHorizonSeconds
 	}
-	for i := range m.topNDirty {
-		m.topNDirty[i] = true
+	m := &dashboardModel{
+		eventBuckets: make([]connectionBucket, maxDashboardHorizonSeconds+1),
+		lastEventIDs: make(map[eventIdentity]struct{}),
+		groupWindow:  groupWindow,
+		groupsDirty:  true,
 	}
 	return m
 }
 
 // loadFromDB seeds recent events for the largest dashboard horizon.
 func (m *dashboardModel) loadFromDB(database *db.DB) {
-	cutoff := time.Now().Add(-time.Duration(m.maxGroupWindow()) * time.Second)
+	now := time.Now()
+	cutoff := now.Add(-time.Duration(m.maxGroupWindow()) * time.Second)
 	rows, err := database.GetConnectionsSince(cutoff)
 	if err != nil {
 		log.Printf("ERROR loadFromDB: %v", err)
 		return
 	}
 	log.Printf("Loaded %d connections from DB", len(rows))
-	// Rows come newest-first; we want oldest-first in our slice.
+	loaded := 0
 	for i := len(rows) - 1; i >= 0; i-- {
 		r := rows[i]
-		dstPort := parseUint32(r.DstPort)
-		srcPort := parseUint32(r.SrcPort)
-		uid := parseUint32(r.UID)
-		pid := parseUint32(r.PID)
-
-		// Try multiple time formats the DB might have.
-		var t time.Time
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
-			if parsed, err := time.Parse(layout, r.Time); err == nil {
-				t = parsed
-				break
-			}
+		eventTime := parseEventTime(r.Time, 0, now)
+		if m.addConnectionGroup(connectionGroupFromRow(r, eventTime), eventTime, now) {
+			loaded++
 		}
-
-		// Use index as sub-second discriminator to avoid dedup collisions.
-		nano := t.UnixNano() + int64(i)
-
-		ev := &pb.Event{
-			Time:     r.Time,
-			Unixnano: nano,
-			Connection: &pb.Connection{
-				Protocol:    r.Protocol,
-				SrcIp:       r.SrcIP,
-				SrcPort:     srcPort,
-				DstIp:       r.DstIP,
-				DstHost:     r.DstHost,
-				DstPort:     dstPort,
-				UserId:      uid,
-				ProcessId:   pid,
-				ProcessPath: r.Process,
-				ProcessArgs: strings.Fields(r.ProcessArgs),
-				ProcessCwd:  r.ProcessCwd,
-			},
-			Rule: &pb.Rule{
-				Name:   r.Rule,
-				Action: r.Action,
-			},
-		}
-		m.recentEvents = append(m.recentEvents, ev)
-		m.seenNanos[ev.Unixnano] = struct{}{}
 	}
+	log.Printf("Aggregated %d/%d in-horizon connections into dashboard buckets", loaded, len(rows))
 	m.invalidateGroups()
 }
 
@@ -185,48 +153,14 @@ func (m *dashboardModel) groupWindowLabel() string {
 }
 
 func (m *dashboardModel) updateStats(stats *pb.Statistics) {
-	m.stats = stats
-	for i := range m.topNDirty {
-		m.topNDirty[i] = true
+	if stats == nil {
+		return
 	}
-	eventsChanged := false
-	for _, ev := range stats.Events {
-		if ev == nil {
-			continue
-		}
-		if _, seen := m.seenNanos[ev.Unixnano]; seen {
-			continue
-		}
-		m.seenNanos[ev.Unixnano] = struct{}{}
-		m.recentEvents = append(m.recentEvents, ev)
-		eventsChanged = true
-	}
-	if m.trimRecentEvents(time.Now()) {
-		eventsChanged = true
-	}
-	if eventsChanged {
+	m.refreshTopN(stats)
+	m.stats = compactStatistics(stats)
+	if m.ingestEvents(stats.Events, time.Now()) {
 		m.invalidateGroups()
 	}
-}
-
-func (m *dashboardModel) trimRecentEvents(now time.Time) bool {
-	cutoff := now.Add(-time.Duration(m.maxGroupWindow()) * time.Second)
-	kept := m.recentEvents[:0]
-	removed := false
-	for _, ev := range m.recentEvents {
-		if ev == nil {
-			removed = true
-			continue
-		}
-		if ev.Unixnano > 0 && time.Unix(0, ev.Unixnano).Before(cutoff) {
-			delete(m.seenNanos, ev.Unixnano)
-			removed = true
-			continue
-		}
-		kept = append(kept, ev)
-	}
-	m.recentEvents = kept
-	return removed
 }
 
 func (m *dashboardModel) View() string {
@@ -274,6 +208,9 @@ func (m *dashboardModel) renderCombinedStats(width, height int) string {
 func (m *dashboardModel) renderTopNPanel(width, height int) string {
 	entries := m.topNEntries(m.topNPage)
 	title := topNLabels[m.topNPage]
+	if total := m.topNTotal[m.topNPage]; total > len(entries) {
+		title = fmt.Sprintf("%s (top %d of %d)", title, len(entries), total)
+	}
 
 	var dots []string
 	for i := 0; i < topNCount; i++ {
@@ -524,64 +461,45 @@ func (m *dashboardModel) invalidateGroups() {
 }
 
 func (m *dashboardModel) groupEventsAt(now time.Time) ([]connGroup, time.Time) {
-	if len(m.recentEvents) == 0 {
-		return nil, time.Time{}
-	}
-
 	window := time.Duration(m.groupWindow) * time.Second
-
-	type groupKey struct {
-		proc, dest, action string
-		port               uint32
-		proto              string
-	}
-
-	groups := make(map[groupKey]*connGroup)
-	var order []groupKey
+	groups := make(map[connectionGroupKey]*connGroup)
 	var nextExpiry time.Time
 
-	for i := len(m.recentEvents) - 1; i >= 0; i-- {
-		ev := m.recentEvents[i]
-		if ev == nil || ev.Connection == nil || ev.Rule == nil {
+	for i := range m.eventBuckets {
+		bucket := &m.eventBuckets[i]
+		if bucket.groups == nil {
 			continue
 		}
-		if ev.Unixnano > 0 {
-			evTime := time.Unix(0, ev.Unixnano)
-			expires := evTime.Add(window)
-			if !expires.After(now) {
-				continue
-			}
-			if nextExpiry.IsZero() || expires.Before(nextExpiry) {
-				nextExpiry = expires
-			}
+
+		bucketStart := time.Unix(bucket.second, 0)
+		if !bucketStart.Add((maxDashboardHorizonSeconds + 1) * time.Second).After(now) {
+			bucket.reset(0)
+			continue
+		}
+		expires := bucketStart.Add(window + time.Second)
+		if !expires.After(now) {
+			continue
+		}
+		if nextExpiry.IsZero() || expires.Before(nextExpiry) {
+			nextExpiry = expires
 		}
 
-		c := ev.Connection
-		proc := extractProcessName(c.ProcessPath)
-		dest := c.DstHost
-		if dest == "" {
-			dest = c.DstIp
-		}
-
-		k := groupKey{proc: proc, dest: dest, port: c.DstPort, proto: c.Protocol, action: ev.Rule.Action}
-		if g, ok := groups[k]; ok {
-			g.Count++
-			if ev.Unixnano > g.LastNano {
-				g.LastNano = ev.Unixnano
+		for key, contribution := range bucket.groups {
+			if group, ok := groups[key]; ok {
+				group.Count += contribution.Count
+				if contribution.LastNano > group.LastNano {
+					group.LastNano = contribution.LastNano
+				}
+			} else {
+				copy := contribution
+				groups[key] = &copy
 			}
-		} else {
-			groups[k] = &connGroup{
-				Process: proc, Dest: dest, Port: c.DstPort,
-				Proto: c.Protocol, Action: ev.Rule.Action,
-				Count: 1, LastNano: ev.Unixnano,
-			}
-			order = append(order, k)
 		}
 	}
 
-	result := make([]connGroup, 0, len(order))
-	for _, k := range order {
-		result = append(result, *groups[k])
+	result := make([]connGroup, 0, len(groups))
+	for _, group := range groups {
+		result = append(result, *group)
 	}
 
 	sort.SliceStable(result, func(i, j int) bool {
@@ -598,42 +516,85 @@ func (m *dashboardModel) topNEntries(page int) []components.TopNEntry {
 	if page < 0 || page >= topNCount || m.stats == nil {
 		return nil
 	}
-	if !m.topNDirty[page] {
-		return m.topNCache[page]
-	}
-
-	var data map[string]uint64
-	switch page {
-	case topNProcesses:
-		data = m.stats.ByExecutable
-	case topNDestinations:
-		data = m.stats.ByHost
-	case topNPorts:
-		data = m.stats.ByPort
-	}
-	m.topNCache[page] = sortedTopN(data, len(data))
-	if page == topNPorts {
-		for i := range m.topNCache[page] {
-			m.topNCache[page][i].Name = formatPortStr(m.topNCache[page][i].Name)
-		}
-	}
-	m.topNDirty[page] = false
 	return m.topNCache[page]
 }
 
+func (m *dashboardModel) refreshTopN(stats *pb.Statistics) {
+	data := [topNCount]map[string]uint64{
+		stats.ByExecutable,
+		stats.ByHost,
+		stats.ByPort,
+	}
+	for page := range data {
+		m.topNTotal[page] = len(data[page])
+		m.topNCache[page] = sortedTopN(data[page], maxDashboardTopNEntries)
+	}
+	for i := range m.topNCache[topNPorts] {
+		m.topNCache[topNPorts][i].Name = formatPortStr(m.topNCache[topNPorts][i].Name)
+	}
+}
+
+func compactStatistics(stats *pb.Statistics) *pb.Statistics {
+	return &pb.Statistics{
+		DaemonVersion: stats.DaemonVersion,
+		Rules:         stats.Rules,
+		Uptime:        stats.Uptime,
+		DnsResponses:  stats.DnsResponses,
+		Connections:   stats.Connections,
+		Ignored:       stats.Ignored,
+		Accepted:      stats.Accepted,
+		Dropped:       stats.Dropped,
+		RuleHits:      stats.RuleHits,
+		RuleMisses:    stats.RuleMisses,
+	}
+}
+
 func sortedTopN(data map[string]uint64, n int) []components.TopNEntry {
-	entries := make([]components.TopNEntry, 0, len(data))
+	if n <= 0 || len(data) == 0 {
+		return nil
+	}
+	if n > len(data) {
+		n = len(data)
+	}
+
+	entries := make(topNHeap, 0, n)
 	for k, v := range data {
-		entries = append(entries, components.TopNEntry{Name: extractProcessName(k), Count: v})
+		entry := components.TopNEntry{Name: extractProcessName(k), Count: v}
+		if len(entries) < n {
+			heap.Push(&entries, entry)
+			continue
+		}
+		if topNEntryBetter(entry, entries[0]) {
+			entries[0] = entry
+			heap.Fix(&entries, 0)
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Count != entries[j].Count {
-			return entries[i].Count > entries[j].Count
-		}
-		return entries[i].Name < entries[j].Name
+		return topNEntryBetter(entries[i], entries[j])
 	})
-	if len(entries) > n {
-		entries = entries[:n]
-	}
 	return entries
+}
+
+type topNHeap []components.TopNEntry
+
+func (h topNHeap) Len() int      { return len(h) }
+func (h topNHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h topNHeap) Less(i, j int) bool {
+	return topNEntryBetter(h[j], h[i])
+}
+func (h *topNHeap) Push(value any) {
+	*h = append(*h, value.(components.TopNEntry))
+}
+func (h *topNHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
+func topNEntryBetter(a, b components.TopNEntry) bool {
+	if a.Count != b.Count {
+		return a.Count > b.Count
+	}
+	return a.Name < b.Name
 }
