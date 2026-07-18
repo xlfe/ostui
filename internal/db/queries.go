@@ -13,21 +13,64 @@ const (
 	maxStoredProcessPathLen = 512
 	maxStoredProcessArgsLen = 512
 	maxStoredProcessCwdLen  = 512
+
+	insertConnectionSQL = `INSERT OR IGNORE INTO connections (time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule, connection_key)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 )
 
 // InsertConnection inserts a connection event, ignoring duplicates.
 func (d *DB) InsertConnection(t, node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs, processCwd, rule string) error {
-	process = truncateStoredText(process, maxStoredProcessPathLen)
-	processArgs = truncateStoredText(processArgs, maxStoredProcessArgsLen)
-	processCwd = truncateStoredText(processCwd, maxStoredProcessCwdLen)
-	key := connectionKey(node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs)
-
-	_, err := d.conn.Exec(
-		`INSERT OR IGNORE INTO connections (time, node, action, protocol, src_ip, src_port, dst_ip, dst_host, dst_port, uid, pid, process, process_args, process_cwd, rule, connection_key)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t, node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs, processCwd, rule, key,
-	)
+	row := normalizeConnection(ConnectionRow{
+		Time: t, Node: node, Action: action, Protocol: protocol,
+		SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstHost: dstHost, DstPort: dstPort,
+		UID: uid, PID: pid, Process: process, ProcessArgs: processArgs, ProcessCwd: processCwd, Rule: rule,
+	})
+	_, err := d.conn.Exec(insertConnectionSQL, connectionInsertArgs(row)...)
 	return err
+}
+
+// InsertConnections inserts a complete daemon event batch in one transaction.
+// If any insert fails, none of the batch is committed.
+func (d *DB) InsertConnections(rows []ConnectionRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(insertConnectionSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, row := range rows {
+		row = normalizeConnection(row)
+		if _, err := stmt.Exec(connectionInsertArgs(row)...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func normalizeConnection(row ConnectionRow) ConnectionRow {
+	row.Process = truncateStoredText(row.Process, maxStoredProcessPathLen)
+	row.ProcessArgs = truncateStoredText(row.ProcessArgs, maxStoredProcessArgsLen)
+	row.ProcessCwd = truncateStoredText(row.ProcessCwd, maxStoredProcessCwdLen)
+	return row
+}
+
+func connectionInsertArgs(row ConnectionRow) []any {
+	key := connectionKey(row.Node, row.Action, row.Protocol, row.SrcIP, row.SrcPort, row.DstIP, row.DstHost, row.DstPort, row.UID, row.PID, row.Process, row.ProcessArgs)
+	return []any{
+		row.Time, row.Node, row.Action, row.Protocol,
+		row.SrcIP, row.SrcPort, row.DstIP, row.DstHost, row.DstPort,
+		row.UID, row.PID, row.Process, row.ProcessArgs, row.ProcessCwd, row.Rule, key,
+	}
 }
 
 func connectionKey(node, action, protocol, srcIP, srcPort, dstIP, dstHost, dstPort, uid, pid, process, processArgs string) string {
@@ -100,7 +143,7 @@ func (d *DB) UpsertNode(addr, hostname, daemonVersion, uptime, rules, cons, cons
 		`INSERT INTO nodes (addr, hostname, daemon_version, daemon_uptime, daemon_rules, cons, cons_dropped, version, status, last_connection)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(addr) DO UPDATE SET
-			hostname=excluded.hostname,
+			hostname=CASE WHEN excluded.hostname = '' THEN nodes.hostname ELSE excluded.hostname END,
 			daemon_version=excluded.daemon_version,
 			daemon_uptime=excluded.daemon_uptime,
 			daemon_rules=excluded.daemon_rules,

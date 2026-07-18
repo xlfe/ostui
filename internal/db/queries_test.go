@@ -56,6 +56,54 @@ func TestInsertConnectionDuplicate(t *testing.T) {
 	}
 }
 
+func TestInsertConnectionsBatch(t *testing.T) {
+	d := openTestDB(t)
+	rows := []ConnectionRow{
+		{
+			Time: "2025-01-01T00:00:00Z", Node: "unix:local", Action: "allow", Protocol: "tcp",
+			SrcIP: "127.0.0.1", SrcPort: "1234", DstIP: "1.1.1.1", DstPort: "443",
+			UID: "1000", PID: "100", Process: "/bin/first", Rule: "first-rule",
+		},
+		{
+			Time: "2025-01-01T00:00:01Z", Node: "unix:local", Action: "deny", Protocol: "udp",
+			SrcIP: "127.0.0.1", SrcPort: "1235", DstIP: "8.8.8.8", DstPort: "53",
+			UID: "1000", PID: "101", Process: "/bin/second", Rule: "second-rule",
+		},
+	}
+
+	if err := d.InsertConnections(rows); err != nil {
+		t.Fatalf("InsertConnections failed: %v", err)
+	}
+	connections, err := d.GetConnections(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(connections) != len(rows) {
+		t.Fatalf("expected %d rows, got %d", len(rows), len(connections))
+	}
+	if connections[0].Process != "/bin/second" || connections[1].Process != "/bin/first" {
+		t.Fatalf("unexpected batch contents: %+v", connections)
+	}
+
+	if err := d.InsertConnections(rows); err != nil {
+		t.Fatalf("duplicate InsertConnections failed: %v", err)
+	}
+	connections, err = d.GetConnections(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(connections) != len(rows) {
+		t.Fatalf("expected duplicate batch to remain at %d rows, got %d", len(rows), len(connections))
+	}
+}
+
+func TestInsertConnectionsEmpty(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.InsertConnections(nil); err != nil {
+		t.Fatalf("empty InsertConnections failed: %v", err)
+	}
+}
+
 func TestInsertConnectionTruncatesStoredArgs(t *testing.T) {
 	d := openTestDB(t)
 	longArgs := strings.Repeat("x", maxStoredProcessArgsLen+100)
@@ -764,6 +812,24 @@ func TestUpsertNodeUpdate(t *testing.T) {
 	}
 	if nodes[0].DaemonVersion != "v2.0" {
 		t.Fatalf("expected version v2.0, got %s", nodes[0].DaemonVersion)
+	}
+}
+
+func TestUpsertNodePreservesHostnameWhenUpdateOmitsIt(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.UpsertNode("peer:1.2.3.4", "named-host", "v1.0", "0", "0", "0", "0", "v1.0", "online"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertNode("peer:1.2.3.4", "", "v1.0", "10", "1", "5", "0", "v1.0", "online"); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, err := d.GetNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].Hostname != "named-host" {
+		t.Fatalf("expected existing hostname preserved, got %+v", nodes)
 	}
 }
 

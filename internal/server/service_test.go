@@ -227,7 +227,7 @@ func TestProcessEventsDeduplication(t *testing.T) {
 		Events: []*pb.Event{
 			{
 				Time:       time.Now().Format(time.RFC3339),
-				Unixnano:  12345,
+				Unixnano:   12345,
 				Connection: conn,
 				Rule:       rule,
 			},
@@ -301,41 +301,106 @@ func TestProcessEventsNewBatchReplacesOld(t *testing.T) {
 	}
 }
 
-func TestUpdateStats(t *testing.T) {
+func TestProcessEventsDistinguishesZeroTimestampEvents(t *testing.T) {
 	d := openTestDB(t)
 	eb := bus.New()
 	cfg := testConfig()
 	svc := newService(cfg, eb, d)
 
 	stats := &pb.Statistics{
-		ByHost:       map[string]uint64{"example.com": 10, "google.com": 5},
-		ByExecutable: map[string]uint64{"/usr/bin/curl": 7},
-		ByAddress:    map[string]uint64{"1.2.3.4": 3},
-		ByPort:       map[string]uint64{"443": 15},
-		ByUid:        map[string]uint64{"1000": 20},
+		Events: []*pb.Event{
+			{
+				Time: "2025-01-01T00:00:00Z",
+				Connection: &pb.Connection{
+					ProcessPath: "/bin/first", DstIp: "1.1.1.1", DstPort: 443, Protocol: "tcp",
+				},
+				Rule: &pb.Rule{Name: "allow-first", Action: "allow"},
+			},
+			{
+				Time: "2025-01-01T00:00:00Z",
+				Connection: &pb.Connection{
+					ProcessPath: "/bin/second", DstIp: "8.8.8.8", DstPort: 53, Protocol: "udp",
+				},
+				Rule: &pb.Rule{Name: "allow-second", Action: "allow"},
+			},
+		},
 	}
+	svc.processEvents("unix:local", stats)
 
-	svc.updateStats(stats)
-
-	// Verify hosts.
-	rows, err := d.GetTopStats("hosts", 10)
+	rows, err := d.GetConnections(10)
 	if err != nil {
-		t.Fatalf("GetTopStats(hosts) failed: %v", err)
+		t.Fatal(err)
 	}
 	if len(rows) != 2 {
-		t.Fatalf("expected 2 host rows, got %d", len(rows))
+		t.Fatalf("expected two distinct zero-timestamp events, got %d", len(rows))
+	}
+}
+
+func TestPersistNodeStatsThrottlesVolatileUpdates(t *testing.T) {
+	d := openTestDB(t)
+	eb := bus.New()
+	svc := newService(testConfig(), eb, d)
+	const node = "unix:local"
+	if err := d.UpsertNode(node, "named-host", "v1", "0", "2", "0", "0", "v1", "online"); err != nil {
+		t.Fatal(err)
 	}
 
-	// Verify procs.
-	rows, err = d.GetTopStats("procs", 10)
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	stats := &pb.Statistics{DaemonVersion: "v1", Uptime: 10, Rules: 2, Connections: 3, Dropped: 1}
+	if err := svc.persistNodeStatsAt(node, stats, base); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeStats(t, d, "named-host", "10", "2", "3")
+
+	stats.Uptime = 11
+	stats.Connections = 4
+	if err := svc.persistNodeStatsAt(node, stats, base.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeStats(t, d, "named-host", "10", "2", "3")
+
+	stats.Rules = 3
+	if err := svc.persistNodeStatsAt(node, stats, base.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeStats(t, d, "named-host", "11", "3", "4")
+
+	stats.Uptime = 20
+	stats.Connections = 8
+	if err := svc.persistNodeStatsAt(node, stats, base.Add(2*time.Second+nodePersistInterval)); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeStats(t, d, "named-host", "20", "3", "8")
+}
+
+func TestPersistNodeStatsHandlesClockMovingBackward(t *testing.T) {
+	d := openTestDB(t)
+	svc := newService(testConfig(), bus.New(), d)
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	stats := &pb.Statistics{DaemonVersion: "v1", Uptime: 10, Rules: 2}
+	if err := svc.persistNodeStatsAt("unix:local", stats, base); err != nil {
+		t.Fatal(err)
+	}
+
+	stats.Uptime = 11
+	if err := svc.persistNodeStatsAt("unix:local", stats, base.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeStats(t, d, "", "11", "2", "0")
+}
+
+func assertNodeStats(t *testing.T, d *db.DB, hostname, uptime, rules, connections string) {
+	t.Helper()
+	nodes, err := d.GetNodes()
 	if err != nil {
-		t.Fatalf("GetTopStats(procs) failed: %v", err)
+		t.Fatal(err)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 proc row, got %d", len(rows))
+	if len(nodes) != 1 {
+		t.Fatalf("expected one node, got %+v", nodes)
 	}
-	if rows[0].What != "/usr/bin/curl" {
-		t.Fatalf("expected proc '/usr/bin/curl', got %q", rows[0].What)
+	got := nodes[0]
+	if got.Hostname != hostname || got.DaemonUptime != uptime || got.DaemonRules != rules || got.Cons != connections {
+		t.Fatalf("unexpected persisted node: %+v", got)
 	}
 }
 

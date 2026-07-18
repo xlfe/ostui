@@ -25,19 +25,55 @@ type service struct {
 	nodes *NodeRegistry
 
 	lastStatsMu sync.Mutex
-	lastStats   map[string]map[int64]struct{}
+	lastStats   map[string]map[daemonEventIdentity]struct{}
+
+	nodePersistMu sync.Mutex
+	nodePersist   map[string]nodePersistState
 
 	maintenanceMu   sync.Mutex
 	lastMaintenance time.Time
 }
 
+const nodePersistInterval = 10 * time.Second
+
+type daemonEventIdentity struct {
+	nano       int64
+	time       string
+	action     string
+	rule       string
+	protocol   string
+	srcIP      string
+	srcPort    uint32
+	dstIP      string
+	dstHost    string
+	dstPort    uint32
+	uid        uint32
+	pid        uint32
+	process    string
+	processArg string
+}
+
+type nodeStatsSnapshot struct {
+	daemonVersion string
+	uptime        uint64
+	rules         uint64
+	connections   uint64
+	dropped       uint64
+}
+
+type nodePersistState struct {
+	at       time.Time
+	snapshot nodeStatsSnapshot
+}
+
 func newService(cfg *config.Config, eventBus *bus.EventBus, database *db.DB) *service {
 	return &service{
-		cfg:       cfg,
-		bus:       eventBus,
-		db:        database,
-		nodes:     newNodeRegistry(),
-		lastStats: make(map[string]map[int64]struct{}),
+		cfg:         cfg,
+		bus:         eventBus,
+		db:          database,
+		nodes:       newNodeRegistry(),
+		lastStats:   make(map[string]map[daemonEventIdentity]struct{}),
+		nodePersist: make(map[string]nodePersistState),
 	}
 }
 
@@ -48,16 +84,11 @@ func (s *service) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingReply,
 
 	if req.Stats != nil {
 		s.processEvents(nodeAddr, req.Stats)
-		s.updateStats(req.Stats)
+		// The dashboard consumes aggregate maps directly from this live update.
+		// Rewriting the same cumulative maps into five otherwise unread tables on
+		// every heartbeat only adds SQLite transactions and retained stale data.
 
-		if err := s.db.UpsertNode(
-			nodeAddr, "", req.Stats.DaemonVersion,
-			fmt.Sprintf("%d", req.Stats.Uptime),
-			fmt.Sprintf("%d", req.Stats.Rules),
-			fmt.Sprintf("%d", req.Stats.Connections),
-			fmt.Sprintf("%d", req.Stats.Dropped),
-			req.Stats.DaemonVersion, "online",
-		); err != nil {
+		if err := s.persistNodeStats(nodeAddr, req.Stats); err != nil {
 			log.Printf("ERROR db.UpsertNode(%s): %v", nodeAddr, err)
 		}
 
@@ -259,18 +290,22 @@ func (s *service) processEvents(nodeAddr string, stats *pb.Statistics) {
 	}
 
 	s.lastStatsMu.Lock()
-	seen, exists := s.lastStats[nodeAddr]
-	if !exists {
-		seen = make(map[int64]struct{})
-		s.lastStats[nodeAddr] = seen
-	}
-	s.lastStatsMu.Unlock()
+	seen := s.lastStats[nodeAddr]
+	current := make(map[daemonEventIdentity]struct{}, len(stats.Events))
+	rows := make([]db.ConnectionRow, 0, len(stats.Events))
 
 	for _, event := range stats.Events {
-		if _, dup := seen[event.Unixnano]; dup {
+		if event == nil {
 			continue
 		}
-		seen[event.Unixnano] = struct{}{}
+		id := identityForDaemonEvent(event)
+		if _, duplicate := current[id]; duplicate {
+			continue
+		}
+		current[id] = struct{}{}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
 
 		conn := event.Connection
 		rule := event.Rule
@@ -278,44 +313,84 @@ func (s *service) processEvents(nodeAddr string, stats *pb.Statistics) {
 			continue
 		}
 
-		if err := s.db.InsertConnection(
-			event.Time, nodeAddr, rule.Action, conn.Protocol,
-			conn.SrcIp, fmt.Sprintf("%d", conn.SrcPort),
-			conn.DstIp, conn.DstHost, fmt.Sprintf("%d", conn.DstPort),
-			fmt.Sprintf("%d", conn.UserId), fmt.Sprintf("%d", conn.ProcessId),
-			conn.ProcessPath, db.FormatArgs(conn.ProcessArgs), conn.ProcessCwd,
-			rule.Name,
-		); err != nil {
-			log.Printf("ERROR db.InsertConnection: %v", err)
-		}
+		rows = append(rows, db.ConnectionRow{
+			Time: event.Time, Node: nodeAddr, Action: rule.Action, Protocol: conn.Protocol,
+			SrcIP: conn.SrcIp, SrcPort: fmt.Sprintf("%d", conn.SrcPort),
+			DstIP: conn.DstIp, DstHost: conn.DstHost, DstPort: fmt.Sprintf("%d", conn.DstPort),
+			UID: fmt.Sprintf("%d", conn.UserId), PID: fmt.Sprintf("%d", conn.ProcessId),
+			Process: conn.ProcessPath, ProcessArgs: db.FormatArgs(conn.ProcessArgs), ProcessCwd: conn.ProcessCwd,
+			Rule: rule.Name,
+		})
 	}
 
-	newSeen := make(map[int64]struct{}, len(stats.Events))
-	for _, e := range stats.Events {
-		newSeen[e.Unixnano] = struct{}{}
+	if err := s.db.InsertConnections(rows); err != nil {
+		s.lastStatsMu.Unlock()
+		log.Printf("ERROR db.InsertConnections(%d events): %v", len(rows), err)
+		return
 	}
-	s.lastStatsMu.Lock()
-	s.lastStats[nodeAddr] = newSeen
+	s.lastStats[nodeAddr] = current
 	s.lastStatsMu.Unlock()
 
 	s.maintainStorage(false)
 }
 
-func (s *service) updateStats(stats *pb.Statistics) {
-	for _, pair := range []struct {
-		table string
-		data  map[string]uint64
-	}{
-		{"hosts", stats.ByHost},
-		{"procs", stats.ByExecutable},
-		{"addrs", stats.ByAddress},
-		{"ports", stats.ByPort},
-		{"users", stats.ByUid},
-	} {
-		if err := s.db.UpsertStats(pair.table, pair.data); err != nil {
-			log.Printf("ERROR db.UpsertStats(%s): %v", pair.table, err)
-		}
+func identityForDaemonEvent(event *pb.Event) daemonEventIdentity {
+	id := daemonEventIdentity{nano: event.Unixnano, time: event.Time}
+	if event.Rule != nil {
+		id.action = event.Rule.Action
+		id.rule = event.Rule.Name
 	}
+	if event.Connection != nil {
+		conn := event.Connection
+		id.protocol = conn.Protocol
+		id.srcIP = conn.SrcIp
+		id.srcPort = conn.SrcPort
+		id.dstIP = conn.DstIp
+		id.dstHost = conn.DstHost
+		id.dstPort = conn.DstPort
+		id.uid = conn.UserId
+		id.pid = conn.ProcessId
+		id.process = conn.ProcessPath
+		id.processArg = db.FormatArgs(conn.ProcessArgs)
+	}
+	return id
+}
+
+func (s *service) persistNodeStats(nodeAddr string, stats *pb.Statistics) error {
+	return s.persistNodeStatsAt(nodeAddr, stats, time.Now())
+}
+
+func (s *service) persistNodeStatsAt(nodeAddr string, stats *pb.Statistics, now time.Time) error {
+	snapshot := nodeStatsSnapshot{
+		daemonVersion: stats.DaemonVersion,
+		uptime:        stats.Uptime,
+		rules:         stats.Rules,
+		connections:   stats.Connections,
+		dropped:       stats.Dropped,
+	}
+
+	s.nodePersistMu.Lock()
+	defer s.nodePersistMu.Unlock()
+
+	previous, exists := s.nodePersist[nodeAddr]
+	structuralChange := !exists || previous.snapshot.daemonVersion != snapshot.daemonVersion || previous.snapshot.rules != snapshot.rules
+	clockMovedBack := exists && now.Before(previous.at)
+	if !structuralChange && !clockMovedBack && now.Sub(previous.at) < nodePersistInterval {
+		return nil
+	}
+
+	if err := s.db.UpsertNode(
+		nodeAddr, "", stats.DaemonVersion,
+		fmt.Sprintf("%d", stats.Uptime),
+		fmt.Sprintf("%d", stats.Rules),
+		fmt.Sprintf("%d", stats.Connections),
+		fmt.Sprintf("%d", stats.Dropped),
+		stats.DaemonVersion, "online",
+	); err != nil {
+		return err
+	}
+	s.nodePersist[nodeAddr] = nodePersistState{at: now, snapshot: snapshot}
+	return nil
 }
 
 func (s *service) maintainStorage(compact bool) {
@@ -343,6 +418,12 @@ func (s *service) handleDisconnect(nodeAddr, sessionPeer string) {
 	if err := s.db.SetNodeStatus(nodeAddr, "offline"); err != nil {
 		log.Printf("ERROR db.SetNodeStatus(%s, offline): %v", nodeAddr, err)
 	}
+	s.lastStatsMu.Lock()
+	delete(s.lastStats, nodeAddr)
+	s.lastStatsMu.Unlock()
+	s.nodePersistMu.Lock()
+	delete(s.nodePersist, nodeAddr)
+	s.nodePersistMu.Unlock()
 
 	select {
 	case s.bus.NodeEvent <- bus.NodeEvent{Type: bus.NodeRemoved, Addr: nodeAddr}:
