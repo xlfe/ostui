@@ -28,11 +28,10 @@ var tabNames = [tabCount]string{"Dashboard", "Rules", "Nodes", "Firewall", "Aler
 
 // Tea messages from the event bus bridge.
 type (
-	statsMsg    bus.StatsUpdate
-	promptMsg   bus.PromptRequest
-	alertMsg    bus.AlertEvent
-	nodeMsg     bus.NodeEvent
-	busCheckMsg struct{}
+	statsMsg  bus.StatsUpdate
+	promptMsg bus.PromptRequest
+	alertMsg  bus.AlertEvent
+	nodeMsg   bus.NodeEvent
 )
 
 // quitMsg is used internally to signal quit via the bus.
@@ -123,13 +122,7 @@ func (a *App) bridgeEvents() {
 // --- tea.Model interface ---
 
 func (a *App) Init() tea.Cmd {
-	return tea.Batch(tickCmd(), a.pollBus())
-}
-
-func (a *App) pollBus() tea.Cmd {
-	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
-		return busCheckMsg{}
-	})
+	return tickCmd()
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -152,9 +145,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.nodes.loadNodes()
 		// Resume ticks only if a prompt isn't already driving a tick chain.
 		if a.prompt.active {
-			return a, a.pollBus()
+			return a, nil
 		}
-		return a, tea.Batch(tickCmd(), a.pollBus())
+		return a, tickCmd()
 
 	case tea.BlurMsg:
 		a.focused = false
@@ -239,15 +232,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.dashboard.tickCount++
 		return a, tickCmd()
-
-	case busCheckMsg:
-		if !a.focused && !a.prompt.active {
-			// Slow down bus polling while blurred: 1s instead of 100ms.
-			return a, tea.Tick(time.Second, func(t time.Time) tea.Msg {
-				return busCheckMsg{}
-			})
-		}
-		return a, a.pollBus()
 
 	case tea.KeyMsg:
 		// Prompt gets priority for key handling.
