@@ -186,11 +186,13 @@ func (m *promptModel) prevVisibleTarget() int {
 	return m.targetCursor
 }
 
-type tickMsg time.Time
+type tickMsg struct {
+	generation uint64
+}
 
-func tickCmd() tea.Cmd {
-	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
-		return tickMsg(t)
+func tickCmd(generation uint64) tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		return tickMsg{generation: generation}
 	})
 }
 
@@ -206,7 +208,7 @@ func (m *promptModel) Update(msg tea.Msg) (bool, tea.Cmd) {
 			cmd := m.respond(m.defaultAction)
 			return true, cmd
 		}
-		return true, tickCmd()
+		return true, nil
 
 	case tea.KeyMsg:
 		switch {

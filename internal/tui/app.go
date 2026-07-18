@@ -3,6 +3,8 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -12,6 +14,7 @@ import (
 	"github.com/safedoor/ostui/internal/bus"
 	"github.com/safedoor/ostui/internal/config"
 	"github.com/safedoor/ostui/internal/db"
+	pb "github.com/safedoor/ostui/proto/protocol"
 )
 
 // View tabs.
@@ -28,10 +31,14 @@ var tabNames = [tabCount]string{"Dashboard", "Rules", "Nodes", "Firewall", "Aler
 
 // Tea messages from the event bus bridge.
 type (
-	statsMsg  bus.StatsUpdate
-	promptMsg bus.PromptRequest
-	alertMsg  bus.AlertEvent
-	nodeMsg   bus.NodeEvent
+	statsMsg          bus.StatsUpdate
+	promptMsg         bus.PromptRequest
+	alertMsg          bus.AlertEvent
+	nodeMsg           bus.NodeEvent
+	swayVisibilityMsg struct {
+		visible bool
+		known   bool
+	}
 )
 
 // quitMsg is used internally to signal quit via the bus.
@@ -47,7 +54,19 @@ type App struct {
 	width, height int
 	activeTab     int
 	showHelp      bool
-	focused       bool
+	focused       bool // true when both terminal focus and compositor visibility allow rendering
+	terminalFocus bool
+	swayVisible   bool
+	swayKnown     bool
+	focusState    atomic.Bool
+
+	pendingStatsMu sync.Mutex
+	pendingStats   *bus.StatsUpdate
+
+	cachedView     tea.View
+	hasCachedView  bool
+	viewDirty      bool
+	tickGeneration uint64
 
 	dashboard *dashboardModel
 	rules     *rulesModel
@@ -65,19 +84,24 @@ func New(cfg *config.Config, eventBus *bus.EventBus, database *db.DB) *App {
 	dash := newDashboardModel(cfg.GroupWindow)
 	dash.loadFromDB(database)
 
-	return &App{
-		cfg:       cfg,
-		bus:       eventBus,
-		db:        database,
-		activeTab: tabDashboard,
-		focused:   true,
-		dashboard: dash,
-		rules:     newRulesModel(database, eventBus),
-		nodes:     newNodesModel(database, eventBus),
-		firewall:  newFirewallModel(),
-		alerts:    newAlertsModel(database),
-		prompt:    newPromptModel(cfg.DefaultAction, cfg.DefaultDuration, cfg.DefaultTimeout, database),
+	app := &App{
+		cfg:           cfg,
+		bus:           eventBus,
+		db:            database,
+		activeTab:     tabDashboard,
+		focused:       true,
+		terminalFocus: true,
+		swayVisible:   true,
+		viewDirty:     true,
+		dashboard:     dash,
+		rules:         newRulesModel(database, eventBus),
+		nodes:         newNodesModel(database, eventBus),
+		firewall:      newFirewallModel(),
+		alerts:        newAlertsModel(database),
+		prompt:        newPromptModel(cfg.DefaultAction, cfg.DefaultDuration, cfg.DefaultTimeout, database),
 	}
+	app.focusState.Store(true)
+	return app
 }
 
 // Run starts the bubbletea program (blocks on main goroutine).
@@ -86,6 +110,11 @@ func (a *App) Run() error {
 
 	// Bridge goroutine: forward bus events to tea program.
 	go a.bridgeEvents()
+	startSwayVisibilityMonitor(a.bus.Done, func(visible, known bool) {
+		if a.program != nil {
+			a.program.Send(swayVisibilityMsg{visible: visible, known: known})
+		}
+	})
 
 	_, err := a.program.Run()
 	return err
@@ -100,6 +129,12 @@ func (a *App) bridgeEvents() {
 			}
 			return
 		case s := <-a.bus.StatsUpdate:
+			if !a.focusState.Load() {
+				a.deferStats(s)
+				if s.Stats == nil || len(s.Stats.Events) == 0 {
+					continue
+				}
+			}
 			if a.program != nil {
 				a.program.Send(statsMsg(s))
 			}
@@ -122,7 +157,7 @@ func (a *App) bridgeEvents() {
 // --- tea.Model interface ---
 
 func (a *App) Init() tea.Cmd {
-	return tickCmd()
+	return a.startTickChain()
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -138,27 +173,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tea.FocusMsg:
-		a.focused = true
-		// Refresh stale data.
-		a.rules.loadRules()
-		a.alerts.loadAlerts()
-		a.nodes.loadNodes()
-		// Resume ticks only if a prompt isn't already driving a tick chain.
-		if a.prompt.active {
-			return a, nil
-		}
-		return a, tickCmd()
+		a.terminalFocus = true
+		return a, a.reconcileVisibility()
 
 	case tea.BlurMsg:
-		a.focused = false
-		// Stop cosmetic ticks — prompt countdown and bus bridge
-		// continue via promptMsg/tickMsg from prompt.
-		return a, nil
+		a.terminalFocus = false
+		return a, a.reconcileVisibility()
+
+	case swayVisibilityMsg:
+		a.swayKnown = msg.known
+		a.swayVisible = msg.visible
+		return a, a.reconcileVisibility()
 
 	case statsMsg:
+		if msg.Stats == nil {
+			return a, nil
+		}
+		if !a.focused {
+			a.deferStats(bus.StatsUpdate(msg))
+			if a.dashboard.ingestEvents(msg.Stats.Events, time.Now()) {
+				a.dashboard.invalidateGroups()
+			}
+			return a, nil
+		}
 		a.dashboard.updateStats(msg.Stats)
-		a.status.daemonVersion = msg.Stats.DaemonVersion
-		a.status.uptime = msg.Stats.Uptime
+		a.updateStatusFromStats(msg.Stats)
 		return a, nil
 
 	case promptMsg:
@@ -166,17 +205,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		closeOldNotification := dismissDesktopNotification(a.activePromptNotificationID)
 		a.activePromptNotificationID = 0
 		a.prompt.Show(&req)
+		a.invalidateView()
 		// Only start a new tick chain if one isn't already running (i.e. app
 		// is blurred and no prior prompt was active). Starting a second chain
 		// while focused causes the countdown to decrement twice per second.
 		if !a.focused {
-			return a, tea.Batch(closeOldNotification, tickCmd(), notifyRuleRequest(&req))
+			return a, tea.Batch(closeOldNotification, a.startTickChain(), notifyRuleRequest(&req))
 		}
 		return a, tea.Batch(closeOldNotification, notifyRuleRequest(&req))
 
 	case ruleCreatedMsg:
 		// A rule was created from the prompt — refresh the rules list.
 		a.rules.loadRules()
+		a.invalidateView()
 		id := a.activePromptNotificationID
 		a.activePromptNotificationID = 0
 		return a, dismissDesktopNotification(id)
@@ -218,26 +259,34 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tickMsg:
+		if msg.generation != a.tickGeneration {
+			return a, nil
+		}
 		if a.prompt.active {
 			a.dashboard.tickCount++
 			handled, cmd := a.prompt.Update(msg)
 			if handled {
+				a.invalidateView()
+				if a.prompt.active {
+					return a, tickCmd(a.tickGeneration)
+				}
 				return a, cmd
 			}
-			return a, tickCmd()
+			return a, tickCmd(a.tickGeneration)
 		}
 		if !a.focused {
 			// Don't reschedule ticks while blurred and no prompt.
 			return a, nil
 		}
 		a.dashboard.tickCount++
-		return a, tickCmd()
+		return a, tickCmd(a.tickGeneration)
 
 	case tea.KeyMsg:
 		// Prompt gets priority for key handling.
 		if a.prompt.active {
 			handled, cmd := a.prompt.Update(msg)
 			if handled {
+				a.invalidateView()
 				return a, cmd
 			}
 		}
@@ -329,12 +378,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) View() tea.View {
+	if !a.focused && a.hasCachedView && !a.viewDirty {
+		return a.cachedView
+	}
+
 	v := tea.NewView("")
 	v.AltScreen = true
 	v.ReportFocus = true
 
 	if a.width == 0 || a.height == 0 {
 		v.SetContent("Initializing...")
+		a.cacheView(v)
 		return v
 	}
 
@@ -382,7 +436,70 @@ func (a *App) View() tea.View {
 	}
 
 	v.SetContent(result)
+	a.cacheView(v)
 	return v
+}
+
+func (a *App) cacheView(view tea.View) {
+	a.cachedView = view
+	a.hasCachedView = true
+	a.viewDirty = false
+}
+
+func (a *App) invalidateView() {
+	a.viewDirty = true
+}
+
+func (a *App) startTickChain() tea.Cmd {
+	a.tickGeneration++
+	return tickCmd(a.tickGeneration)
+}
+
+func (a *App) reconcileVisibility() tea.Cmd {
+	wasFocused := a.focused
+	a.focused = a.terminalFocus && (!a.swayKnown || a.swayVisible)
+	a.focusState.Store(a.focused)
+	if a.focused == wasFocused {
+		return nil
+	}
+	if !a.focused {
+		if !a.prompt.active {
+			a.tickGeneration++
+		}
+		return nil
+	}
+
+	if pending := a.takeDeferredStats(); pending != nil && pending.Stats != nil {
+		a.dashboard.updateStatsSummary(pending.Stats)
+		a.updateStatusFromStats(pending.Stats)
+	}
+	a.rules.loadRules()
+	a.alerts.loadAlerts()
+	a.nodes.loadNodes()
+	a.invalidateView()
+	if a.prompt.active {
+		return nil
+	}
+	return a.startTickChain()
+}
+
+func (a *App) deferStats(update bus.StatsUpdate) {
+	a.pendingStatsMu.Lock()
+	a.pendingStats = &update
+	a.pendingStatsMu.Unlock()
+}
+
+func (a *App) takeDeferredStats() *bus.StatsUpdate {
+	a.pendingStatsMu.Lock()
+	deferred := a.pendingStats
+	a.pendingStats = nil
+	a.pendingStatsMu.Unlock()
+	return deferred
+}
+
+func (a *App) updateStatusFromStats(stats *pb.Statistics) {
+	a.status.daemonVersion = stats.DaemonVersion
+	a.status.uptime = stats.Uptime
 }
 
 func (a *App) renderTabBar() string {

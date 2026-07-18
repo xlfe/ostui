@@ -65,6 +65,20 @@ make proto
 
 Make sure `opensnitchd` is configured to connect to the same socket address.
 
+### Visibility and focus
+
+ostui pauses cosmetic ticks and reuses its last rendered frame when the terminal is not visible. OpenSnitch RPC handling, connection accounting, and rule prompts continue in the background.
+
+[Kitty focus tracking](https://sw.kovidgoyal.net/kitty/faq/#using-a-color-theme-with-a-background-color-does-not-work-well-in-vim) works without extra configuration: ostui requests terminal focus reporting and Kitty sends focus-in/focus-out events. On Linux under Sway, ostui also subscribes directly to the native Sway IPC socket from `SWAYSOCK` and checks the matching window's `visible` state, so switching to another workspace pauses rendering even when keyboard-focus reporting is delayed. This integration is event-driven and does not invoke `swaymsg`.
+
+If Kitty is running inside tmux, enable focus forwarding in `tmux.conf`:
+
+```tmux
+set -g focus-events on
+```
+
+If multiple compositor windows share the same owning PID and cannot be identified uniquely, ostui safely falls back to Kitty's terminal focus events.
+
 ### Flags
 
 | Flag | Default | Description |

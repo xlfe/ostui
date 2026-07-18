@@ -156,11 +156,18 @@ func (m *dashboardModel) updateStats(stats *pb.Statistics) {
 	if stats == nil {
 		return
 	}
-	m.refreshTopN(stats)
-	m.stats = compactStatistics(stats)
+	m.updateStatsSummary(stats)
 	if m.ingestEvents(stats.Events, time.Now()) {
 		m.invalidateGroups()
 	}
+}
+
+func (m *dashboardModel) updateStatsSummary(stats *pb.Statistics) {
+	if stats == nil {
+		return
+	}
+	m.refreshTopN(stats)
+	m.stats = compactStatistics(stats)
 }
 
 func (m *dashboardModel) View() string {
